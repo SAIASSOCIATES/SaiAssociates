@@ -497,3 +497,30 @@ a.v-name { color: inherit; text-decoration: none; }
 .v-bk-warn-inline { color: #9a6514; }
 .v-bg-card details summary { cursor: pointer; color: var(--teal); margin-top: .3rem; }
 @media (max-width: 560px) { .v-bg-grid { grid-template-columns: 1fr; } }
+
+/* Copy server to vault: options and check summary */
+.v-bk-start p { margin: 0 0 .9rem; line-height: 1.6; }
+.v-bk-start .v-check { margin: .55rem 0; line-height: 1.5; }
+.v-bk-n { display: inline-block; min-width: 2.6rem; color: var(--teal-dark); font-variant-numeric: tabular-nums; }
+
+/* Copy server to vault: the folder being worked on, and the ones just finished */
+.v-bk-client { margin-top: 1rem; padding: .9rem 1rem; border: 1px solid var(--line); border-radius: 14px; background: #fbfdfd; }
+.v-bk-client-head { display: flex; align-items: baseline; gap: .5rem; flex-wrap: wrap; margin-bottom: .55rem; }
+.v-bk-client-name { color: var(--teal-dark); font-size: 1rem; overflow-wrap: anywhere; }
+.v-bk-stages { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem; margin-bottom: .6rem; font-size: .8rem; }
+.v-bk-stage { padding: .22rem .6rem; border-radius: 999px; border: 1px solid var(--line); color: #7a8888; background: #fff; white-space: nowrap; }
+.v-bk-stage.now { color: var(--teal-dark); border-color: #b9dede; background: #eef8f8; }
+.v-bk-stage.done { color: #1b6b3e; border-color: #cbe9d7; background: #e8f6ee; }
+.v-bk-stage.off { opacity: .55; }
+.v-bk-sep { font-size: .6rem; color: #b4c2c2; }
+.v-meter--thin { height: 6px; margin: 0 0 .45rem; }
+.v-bk-recent { margin-top: .9rem; }
+.v-bk-recent ul { list-style: none; margin: .35rem 0 0; padding: 0; font-size: .84rem; }
+.v-bk-recent li { display: flex; gap: .5rem; align-items: baseline; padding: .28rem 0; border-top: 1px solid var(--line); }
+.v-bk-recent li:first-child { border-top: 0; }
+.v-bk-recent li i { width: 1rem; color: #1b6b3e; flex: none; }
+.v-bk-recent li.idle i { color: #9aa8a8; }
+.v-bk-recent li.bad i { color: #b7791f; }
+.v-bk-recent li span { color: var(--ink); overflow-wrap: anywhere; }
+.v-bk-recent li em { font-style: normal; color: var(--muted); overflow-wrap: anywhere; }
+@media (max-width: 560px) { .v-bk-recent li { flex-wrap: wrap; } }

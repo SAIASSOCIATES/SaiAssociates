@@ -15,7 +15,7 @@
          ================================================================= -->
     <script>
         window.VAULT_CONFIG = {
-            api: 'https://script.google.com/macros/s/AKfycbznLv4SfXohNZUzd2Putlv97RFnfcHYsRQkgF8RzgiJ_ivq9o18ol4dvky-MWHkVZPHxg/exec'
+            api: 'PASTE_MASTER_WEB_APP_URL_HERE'
         };
     </script>
 </head>
@@ -215,6 +215,8 @@
                     <div class="v-meter"><span class="vault" id="bkBar"></span></div>
                     <div class="v-bk-counts" id="bkCounts"></div>
                     <div class="v-small v-muted v-bk-current" id="bkCurrent"></div>
+                    <div class="v-bk-client" id="bkClient" hidden></div>
+                    <div class="v-bk-recent" id="bkRecent" hidden></div>
                 </div>
 
                 <div class="v-panel v-pad v-bk-report" id="bkReport" hidden></div>
@@ -231,10 +233,10 @@
                 <div class="v-panel v-pad v-bk-up">
                     <div>
                         <h2 class="v-h2">Copy the office server to the vault</h2>
-                        <p class="v-muted">For the first set-up, or after a day of working offline on the server. In the Client data folder, each top-level folder is one client; the Office data folder goes to the vault’s Office data space. You see exactly what will happen and confirm before anything is copied.</p>
+                        <p class="v-muted">For the first set-up, or after working offline on the server. It goes one client folder at a time: compares it with the vault, copies what is new or changed, then the next. Client folders that have not changed since their last copy are skipped, and if it stops, it carries on next time. Nothing on the server is changed and nothing in the vault is deleted.</p>
                         <p class="v-bk-last" id="bkLastUp"></p>
                     </div>
-                    <button class="v-btn v-btn--ghost" id="bkUpCheck"><i class="fas fa-upload"></i> Check what would be copied</button>
+                    <button class="v-btn v-btn--ghost" id="bkUpCheck"><i class="fas fa-upload"></i> Copy server to vault…</button>
                 </div>
             </section>
 

@@ -415,9 +415,20 @@
         for (var i = 0; i < driveIds.length; i++) {
             var d = V().driveOf(driveIds[i]);
             if (onDrive) onDrive(d);
-            var inv;
-            try { inv = await agentCall(d.id, 'inventory', {}); }
-            catch (err) { failedDrives.push({ label: d.label, error: err.message }); continue; }
+            // Asked for in pieces of about 30 seconds each, so a big drive never times out.
+            var inv = { rootId: '', folders: [], files: [] }, cursor = null, okList = true;
+            do {
+                if (B.stop) throw stopErr();
+                var part;
+                try { part = await agentCall(d.id, 'inventory', { paged: true, cursor: cursor }); }
+                catch (err) { failedDrives.push({ label: d.label, error: err.message }); okList = false; break; }
+                inv.rootId = part.rootId;
+                Array.prototype.push.apply(inv.folders, part.folders);
+                Array.prototype.push.apply(inv.files, part.files);
+                cursor = part.cursor || null;
+                if (onDrive) onDrive(d, inv.files.length);
+            } while (cursor);
+            if (!okList) continue;
             okDrives.push(d.id);
             var parent = {}, name = {};
             inv.folders.forEach(function (f) { parent[f[0]] = f[1]; name[f[0]] = f[2]; });
@@ -434,6 +445,7 @@
                 return out;
             };
             inv.folders.forEach(function (f) {
+                if (f[0] === inv.rootId) return;
                 var p = place(f[0]);
                 if (p && p.parts.length) folders.push({ id: f[0], client: p.client, parts: p.parts, ids: p.ids });
                 if (f[1] === inv.rootId && !byFolder[f[0]] && !moving[f[0]]) unknown.push(d.label + ': ' + f[2]);
@@ -484,7 +496,9 @@
         drive: 'Drives that could not be reached (their files were not checked)',
         removed: 'Moved to the vault trash (not on the server)',
         cleaned: 'Deleted for good from “' + REPLACED + '”',
-        unreadable: 'Could not be read on the server (skipped, nothing changed)'
+        unreadable: 'Could not be read on the server (skipped, nothing changed)',
+        bothused: 'Changed in both places: the server copy was used (the vault’s version is kept in Google Drive’s version history)',
+        unchanged: 'Skipped: not changed on the server since the last copy'
     };
     var ALERT = /folder|conflict|differs|failed|drive|unreadable/;
 
@@ -557,7 +571,7 @@
             B.report = run;
             keepReport(run);
         }
-        if (!run.fatal && !run.cancelledBeforeStart && kind !== 'selected' && kind !== 'retry' && kind !== 'clean') {
+        if (!run.fatal && !run.cancelledBeforeStart && kind !== 'selected' && kind !== 'retry' && kind !== 'clean' && kind !== 'upcheck') {
             V().api('backupDone', { direction: kind === 'up' ? 'up' : 'down', files: run.copied, bytes: run.copiedBytes, failed: run.failed,
                 issues: run.issues.filter(function (i) { return i.group !== 'failed'; }).length })
                 .then(function (r) { V().S.backup = r.backup; renderChip(); render(); }).catch(function () {});
@@ -572,6 +586,7 @@
     }
     function summaryLine(run) {
         if (run.kind === 'clean') return run.copied ? 'Deleted ' + run.copied + ' older cop' + (run.copied === 1 ? 'y' : 'ies') + ' (' + V().bytes(run.copiedBytes) + ').' : 'There were no older copies to delete.';
+        if (run.kind === 'upcheck') return 'Check finished. Nothing was copied.';
         if (run.kind === 'up') return 'Copied ' + run.copied + ' file' + (run.copied === 1 ? '' : 's') + ' to the vault' + (run.failed ? ', ' + run.failed + ' failed' : '') + '.';
         return run.copied ? 'Backed up ' + run.copied + ' file' + (run.copied === 1 ? '' : 's') + ' to the server' + (run.failed ? ', ' + run.failed + ' failed' : '') + '.'
             : (run.failed ? run.failed + ' file(s) could not be copied.' : 'The server is up to date.');
@@ -622,7 +637,7 @@
             opts.selection.forEach(function (x) { var c = S.clients.filter(function (y) { return y.id === x.clientId; })[0]; if (c) want[c.driveId] = 1; });
             driveIds = driveIds.filter(function (id) { return want[id]; });
         }
-        var cloud = await cloudFiles(driveIds, function (d) { run.phase = 'Listing files on ' + d.label + '…'; paint(true); });
+        var cloud = await cloudFiles(driveIds, function (d, n) { run.phase = 'Listing files on ' + d.label + '…' + (n ? ' ' + n.toLocaleString('en-IN') + ' so far' : ''); paint(true); });
         cloud.failedDrives.forEach(function (f) { issue(run, 'drive', null, f.label, f.error); });
         var partial = !!(opts.selection || opts.only);
         if (!partial) cloud.unknown.forEach(function (n) { issue(run, 'noclient', null, n, 'Press “Rescan drives” on the Storage page to add it as a client.'); });
@@ -858,56 +873,93 @@
     /* ---------------------------------------------------------------
        UP: office server -> vault
        --------------------------------------------------------------- */
-    async function readServer(sc, run) {
-        // The chosen folder itself cannot be read (drive letter disconnected, folder moved or renamed): stop with a clear message.
-        var topErr = function (err) {
-            return new Error('The ' + sc.label + ' folder (“' + sc.disk.root.name + '”) could not be opened. Check that the server is connected and the folder still exists, then press “Change” next to it and choose it again. (' + (err && err.message || err) + ')');
-        };
-        var out = { groups: [], loose: [], unreadable: [] }, count = 0;
-        var head = function (g) { return sc.key === 'clients' ? [g.name] : []; };
-        // A file or folder the browser cannot open is listed and skipped; the scan carries on.
-        var walk = async function (dir, parts, g) {
+    /* The server folder's client folders (names only; quick). For Office data, the folder itself. */
+    async function listServer(sc) {
+        if (sc.key === 'office') return { groups: [{ name: 'Office data', handle: sc.disk.root }], loose: [] };
+        var out = { groups: [], loose: [] };
+        try {
+            for await (var entry of sc.disk.root.values()) {
+                if (B.stop) throw stopErr();
+                if (entry.kind === 'file') { if (!SKIP_FILE.test(entry.name)) out.loose.push(entry.name); continue; }
+                if (SKIP_DIR.test(entry.name)) continue;
+                out.groups.push({ name: entry.name, handle: entry });
+            }
+        } catch (err) { if (err.stopped) throw err; throw topErr(sc, err); }
+        out.groups.sort(function (a, b) { return a.name.localeCompare(b.name, 'en', { numeric: true, sensitivity: 'base' }); });
+        return out;
+    }
+    // The chosen folder itself cannot be read (drive letter disconnected, folder moved or renamed): stop with a clear message.
+    function topErr(sc, err) {
+        return new Error('The ' + sc.label + ' folder (“' + sc.disk.root.name + '”) could not be opened. Check that the server is connected and the folder still exists, then press “Change” next to it and choose it again. (' + (err && err.message || err) + ')');
+    }
+
+    /* Every file in one client folder on the server. A file or folder the browser cannot open is listed and skipped. */
+    async function readGroup(sc, g, run, unread) {
+        g.files = []; g.bytes = 0;
+        var head = sc.key === 'clients' ? [g.name] : [], count = 0;
+        var walk = async function (dir, parts) {
             try {
                 for await (var e of dir.values()) {
                     if (B.stop) throw stopErr();
                     try {
-                        if (e.kind === 'directory') { if (!SKIP_DIR.test(e.name)) await walk(e, parts.concat(e.name), g); continue; }
+                        if (e.kind === 'directory') { if (!SKIP_DIR.test(e.name)) await walk(e, parts.concat(e.name)); continue; }
                         if (SKIP_FILE.test(e.name)) continue;
                         var file = await e.getFile();
                         g.files.push({ parts: parts.concat(e.name), file: file });
                         g.bytes += file.size;
-                        if (++count % 25 === 0) { run.current = count + ' files found'; paint(); }
+                        ++count;
+                        if (run.step) run.step.n = count;
+                        if (count % 25 === 0) paint();
                     } catch (err) {
                         if (err.stopped) throw err;
-                        out.unreadable.push({ path: head(g).concat(parts, e.name).join('/'), error: err });
+                        var up = head.concat(parts, e.name).join('/');
+                        unread.push({ path: up, note: unreadableNote(up, err) });
                     }
                 }
             } catch (err) {
                 if (err.stopped) throw err;
-                if (dir === sc.disk.root) throw topErr(err);
-                out.unreadable.push({ path: head(g).concat(parts).join('/') + '/ (folder)', error: err });
+                if (dir === sc.disk.root) throw topErr(sc, err);
+                var fp = head.concat(parts).join('/') + '/ (folder)';
+                unread.push({ path: fp, note: unreadableNote(fp, err) });
             }
         };
-        if (sc.key === 'office') {
-            var g = { name: 'Office data', files: [], bytes: 0 };
-            await walk(sc.disk.root, [], g);
-            out.groups.push(g);
-        } else {
-            try {
-                for await (var entry of sc.disk.root.values()) {
-                    if (B.stop) throw stopErr();
-                    if (entry.kind === 'file') { if (!SKIP_FILE.test(entry.name)) out.loose.push(entry.name); continue; }
-                    if (SKIP_DIR.test(entry.name)) continue;
-                    out.groups.push({ name: entry.name, handle: entry, files: [], bytes: 0 });
-                }
-            } catch (err) { if (err.stopped) throw err; throw topErr(err); }
-            out.groups.sort(function (a, b) { return a.name.localeCompare(b.name, 'en', { numeric: true, sensitivity: 'base' }); });
-            for (var i = 0; i < out.groups.length; i++) await walk(out.groups[i].handle, [], out.groups[i]);
-        }
-        if (out.unreadable.length) {
-            out.unreadable.forEach(function (u) { u.note = unreadableNote(u.path, u.error); });
-        }
+        await walk(g.handle, []);
         run.current = '';
+    }
+
+    /* A short fingerprint of a server client folder: number of files, total size, newest change and the file names.
+       If it is the same as at the last copy, nothing in that folder changed on the server. */
+    function folderSig(g) {
+        var latest = 0, names = 0;
+        g.files.forEach(function (f) {
+            if (f.file.lastModified > latest) latest = f.file.lastModified;
+            var str = lower(f.parts.join('/')), h = 0;
+            for (var i = 0; i < str.length; i++) h = (h * 31 + str.charCodeAt(i)) | 0;
+            names = (names + h) | 0;
+        });
+        return g.files.length + ':' + g.bytes + ':' + latest + ':' + names;
+    }
+
+    /* One client folder in the vault, listed in one call (the agent goes through it a level at a time). */
+    async function vaultClient(c) {
+        var r = await agentCall(c.driveId, 'tree', { withinId: c.folderId, long: true });
+        if (!r.complete) throw new Error('It has too many files to list in one go');
+        var folders = {}, memo = {};
+        r.items.forEach(function (it) { if (it.isFolder) folders[it.id] = it; });
+        var pathOf = function (fid) {
+            if (fid === c.folderId) return [];
+            if (fid in memo) return memo[fid];
+            var f = folders[fid], up = f ? pathOf(f.parent) : null;
+            return (memo[fid] = up ? up.concat(f.name) : null);
+        };
+        var out = [];
+        r.items.forEach(function (it) {
+            if (it.isFolder || it.mimeType === 'application/vnd.google-apps.shortcut') return;
+            var p = pathOf(it.parent);
+            if (!p) return;
+            var native = /^application\/vnd\.google-apps\./.test(it.mimeType);
+            out.push({ id: it.id, parts: p.concat(it.name), size: it.size, md5: it.md5, mime: it.mimeType, modified: it.modified, native: native, fp: native ? 'mt:' + it.modified : it.md5 });
+        });
         return out;
     }
 
@@ -921,250 +973,269 @@
         return why + hint;
     }
 
-    function startUp(opts) {
-        opts = opts || {};
-        return withRun(opts.only ? 'up' : 'up', opts.only ? 'Failed copies to the vault retried' : 'Office server copied to the vault', opts.scopes || null, async function (run, scopes) {
-            var plan = await planUp(run, scopes, opts);
-            if (!plan) return;
-            B.running = null; B.waiting = true; V().S.busy--;            // the confirm dialog is up
-            renderChip(); render();
-            var go = await confirmUp(plan);
-            V().S.busy++; B.running = run; B.waiting = false;
-            if (!go) { run.cancelledBeforeStart = true; return; }
-            plan.mirror = go.mirror;
-            plan.conflicts.forEach(function (it) {
-                if (go.useServer) it.how = 'replace';
-                else issue(run, 'conflict', it.scope, it.localPath, 'Changed on the server and in the vault. Both copies were left as they are.');
-            });
-            await executeUp(run, plan);
-        }, { gesture: true });
-    }
-
-    async function planUp(run, scopes, opts) {
-        var S = V().S;
-        run.phase = 'Checking the drives…'; paint(true);
-        await V().refreshAll();
-        var offline = S.drives.filter(function (d) { return !d.online; });
-        if (offline.length) throw new Error(offline.map(function (d) { return d.label; }).join(', ') + ' cannot be reached. All drives must be online to copy the server to the vault.');
-        var cloud = await cloudFiles(S.drives.map(function (d) { return d.id; }), function (d) { run.phase = 'Listing files on ' + d.label + '…'; paint(true); });
-        if (cloud.failedDrives.length) throw new Error('Could not list ' + cloud.failedDrives.map(function (f) { return f.label; }).join(', ') + '. Try again.');
-
-        var byId = {}, byClient = {};
-        cloud.files.forEach(function (f) { byId[f.id] = f; (byClient[f.client.id] = byClient[f.client.id] || []).push(f); });
-        var plan = { pcs: [], upload: 0, uploadBytes: 0, replace: 0, replaceBytes: 0, same: 0, newClients: 0, removeFiles: [], removeClients: [],
-            needBytes: 0, conflicts: [], keptDeleted: 0, vaultNewer: 0, perScope: {}, retry: !!opts.only };
-        var hashList = [], matched = {};
-
-        for (var si = 0; si < scopes.length; si++) {
-            var sc = scopes[si], k = sc.key;
-            run.phase = 'Reading the ' + sc.label + ' folder…'; paint(true);
-            var rec = sc.rec = run.recs[k] = await loadRecord(sc.disk);
-            rec.upFailed = rec.upFailed || {};
-            var server = await readServer(sc, run);
-            if (!opts.only) server.loose.forEach(function (n) { issue(run, 'loose', k, n); });
-            server.unreadable.forEach(function (u) { issue(run, 'unreadable', k, u.path, u.note); });
-            plan.unreadable = (plan.unreadable || 0) + server.unreadable.length;
-            var partialRead = server.unreadable.length > 0;
-            var recByPath = {};
-            Object.keys(rec.files).forEach(function (id) { recByPath[lower(rec.files[id].p)] = id; });
-            var clientByName = {};
-            S.clients.forEach(function (c) { if (c.status !== 'missing' && c.kind !== 'office') clientByName[lower(c.name.trim())] = c; });
-            var office = S.clients.filter(function (c) { return c.kind === 'office' && c.status !== 'missing'; })[0];
-            var only = opts.only ? (opts.only[k] || {}) : null;
-            var ps = plan.perScope[k] = { files: 0, groups: server.groups.length };
-
-            server.groups.forEach(function (g) {
-                var c = k === 'office' ? office : clientByName[lower(g.name.trim())];
-                var pc = { scope: k, rec: rec, name: k === 'office' ? 'Office data' : g.name.trim(), client: c || null, bytes: g.bytes, items: [] };
-                var cm = {};
-                if (c) (byClient[c.id] || []).forEach(function (f) { var key = lower(f.parts.join('/')); if (!cm[key]) cm[key] = f; });
-                g.files.forEach(function (lf) {
-                    var localPath = (k === 'clients' ? [g.name] : []).concat(lf.parts).join('/');
-                    if (only && !only[lower(localPath)]) return;
-                    ps.files++;
-                    var item = { scope: k, rel: lf.parts.join('/'), parts: lf.parts, file: lf.file, localPath: localPath, how: 'new' };
-                    var rid = recByPath[lower(localPath)];
-                    var e = rid && rec.files[rid];
-                    var untouched = e && e.ls === lf.file.size && e.lm === lf.file.lastModified;
-                    if (e) {
-                        var cf = byId[rid];
-                        if (e.g || !cf) {
-                            if (untouched) { item.how = 'skip'; plan.keptDeleted++; pc.items.push(item); return; }
-                        } else {
-                            matched[cf.id] = 1;
-                            item.cloud = cf;
-                            var vaultChanged = cf.fp !== e.m;
-                            if (untouched && !vaultChanged) item.how = 'same';
-                            else if (untouched) { item.how = 'skip'; plan.vaultNewer++; }
-                            else if (!vaultChanged) item.how = cf.md5 ? 'replace' : 'new';
-                            else { item.how = 'conflict'; plan.conflicts.push(item); }
-                            pc.items.push(item);
-                            return;
-                        }
-                    }
-                    var byName = cm[lower(item.rel)];
-                    if (byName && !matched[byName.id] && !(rec.files[byName.id] && lower(rec.files[byName.id].p) !== lower(localPath))) {
-                        matched[byName.id] = 1;
-                        item.cloud = byName;
-                        if (!byName.md5) item.how = 'new';
-                        else if (byName.size === lf.file.size) { item.how = 'hash'; hashList.push(item); }
-                        else item.how = 'replace';
-                    }
-                    pc.items.push(item);
-                });
-                if (!c) plan.newClients++;
-                plan.pcs.push(pc);
-            });
-            if (partialRead) plan.mirrorOff = true;
-            if (!only && !partialRead) {
-                var names = {};
-                server.groups.forEach(function (g) { names[lower(g.name.trim())] = 1; });
-                plan.pcs.filter(function (pc) { return pc.scope === k && pc.client; }).forEach(function (pc) {
-                    (byClient[pc.client.id] || []).forEach(function (f) { if (!matched[f.id] && f.md5) plan.removeFiles.push({ scope: k, client: pc.client, file: f }); });
-                });
-                if (k === 'clients') S.clients.forEach(function (c) { if (c.status === 'ok' && c.kind !== 'office' && !names[lower(c.name.trim())]) plan.removeClients.push(c); });
-            }
-        }
-
-        if (hashList.length) {
-            run.phase = 'Comparing ' + hashList.length + ' files with the vault…';
-            var n = 0;
-            await pool(hashList, 3, async function (it) {
-                var h;
-                try { h = await md5OfFile(it.file); }
-                catch (err) {
-                    if (err.stopped) throw err;
-                    it.how = 'unreadable';
-                    plan.unreadable = (plan.unreadable || 0) + 1;
-                    issue(run, 'unreadable', it.scope, it.localPath, unreadableNote(it.localPath, err));
-                    return;
-                }
-                it.how = h === it.cloud.md5 ? 'same' : 'replace';
-                it.md5 = h;
-                if (++n % 10 === 0) { run.current = n + ' of ' + hashList.length + ' compared'; paint(); }
-            });
-            run.current = '';
-        }
-        plan.pcs.forEach(function (pc) {
-            pc.items.forEach(function (it) {
-                if (it.how === 'same') plan.same++;
-                else if (it.how === 'replace') { plan.replace++; plan.replaceBytes += it.file.size; plan.needBytes += Math.max(0, it.file.size - it.cloud.size); }
-                else if (it.how === 'new') { plan.upload++; plan.uploadBytes += it.file.size; plan.needBytes += it.file.size; }
-            });
-        });
-        plan.free = S.drives.filter(function (d) { return d.status === 'active'; })
-            .reduce(function (a, d) { return a + Math.max(0, d.limit - d.used - (300 * 1048576)); }, 0);
-        plan.folderIssues = run.issues.filter(function (i) { return i.group === 'folder'; }).map(function (i) { return i.path + ': ' + i.note; });
-        run.phase = 'Waiting for you to confirm…'; paint(true);
-        return plan;
-    }
-
-    function confirmUp(plan) {
-        var X = V(), esc = X.esc;
-        var line = function (n, label, extra) {
-            label = label.replace(/\{([^|}]*)\|([^}]*)\}/g, function (m, one, many) { return n === 1 ? one : many; });
-            return '<li><strong>' + n.toLocaleString('en-IN') + '</strong> ' + label + (extra ? ' <span class="v-muted">' + extra + '</span>' : '') + '</li>';
-        };
-        var clientsPcs = plan.pcs.filter(function (p) { return p.scope === 'clients'; });
-        var officePc = plan.pcs.filter(function (p) { return p.scope === 'office'; })[0];
-        var html = '<ul class="v-bk-plan">' +
-            (plan.perScope.clients ? line(clientsPcs.length, 'client {folder|folders} on the server',
-                clientsPcs.filter(function (p) { return !p.client; }).length ? '(' + clientsPcs.filter(function (p) { return !p.client; }).length + ' new in the vault, placed on the drives in A–Z order)' : '') : '') +
-            (officePc ? line(officePc.items.length, 'office {file|files} on the server', officePc.client ? '(Office data space)' : '(a new Office data space will be created)') : '') +
-            line(plan.upload, '{file|files} to copy to the vault', X.bytes(plan.uploadBytes)) +
-            line(plan.replace, '{file differs|files differ} in the vault and will be replaced by the server copy', X.bytes(plan.replaceBytes) + (plan.replace ? ' · the vault keeps the previous version in Google Drive’s version history' : '')) +
-            line(plan.same, '{file is|files are} already the same (skipped)') +
-            (plan.vaultNewer ? line(plan.vaultNewer, '{file is|files are} newer in the vault', '(the next backup brings them to the server)') : '') +
-            (plan.keptDeleted ? line(plan.keptDeleted, '{file was|files were} deleted or renamed in the vault and only kept on the server', '(not copied back)') : '') + '</ul>' +
-            (plan.folderIssues && plan.folderIssues.length ? '<p class="v-bk-warn"><i class="fas fa-triangle-exclamation"></i> Not included this time: ' +
-                plan.folderIssues.map(esc).join('; ') + '</p>' : '') +
-            (plan.unreadable ? '<p class="v-bk-warn"><i class="fas fa-triangle-exclamation"></i> ' + plan.unreadable + ' item' + (plan.unreadable === 1 ? '' : 's') +
-                ' on the server could not be read and will be skipped. They are listed with the reason after this run. Fix them (usually by shortening or renaming) and run this again.' +
-                (plan.mirrorOff ? ' Because of this, “make the vault match the server” is not offered this time, so nothing in the vault is removed by mistake.' : '') + '</p>' : '') +
-            (plan.conflicts.length ? '<div class="v-bk-mirror"><label class="v-check"><input type="checkbox" id="bkUseServer"> Use the server copy for ' + plan.conflicts.length +
-                ' file(s) changed in both places</label><p class="v-small v-muted">' + plan.conflicts.slice(0, 5).map(function (it) { return esc(where(it.scope, it.localPath)); }).join('<br>') +
-                (plan.conflicts.length > 5 ? '<br>…' : '') + '<br>If you leave this unticked, both copies stay as they are. If ticked, the vault keeps its version in Google Drive’s version history.</p></div>' : '') +
-            (plan.needBytes > plan.free ? '<p class="v-bk-warn"><i class="fas fa-triangle-exclamation"></i> This needs about ' + X.bytes(plan.needBytes) +
-                ' but the drives have about ' + X.bytes(plan.free) + ' free. Add a drive or free up space first, or some files will fail.</p>' : '') +
-            (plan.removeFiles.length || plan.removeClients.length ?
-                '<div class="v-bk-mirror"><label class="v-check"><input type="checkbox" id="bkMirror"> Make the vault match the server exactly</label>' +
-                '<p class="v-small v-muted">Moves to the <strong>vault trash</strong> (you can restore them from the Storage page for 30 days): ' + plan.removeFiles.length + ' vault file(s) that are not on the server' +
-                (plan.removeClients.length ? ', and ' + plan.removeClients.length + ' client folder(s) that are not on the server (' +
-                    plan.removeClients.slice(0, 6).map(function (c) { return esc(c.name); }).join(', ') + (plan.removeClients.length > 6 ? '…' : '') + ')' : '') +
-                '. Google Docs created in the vault are never removed. Leave this unticked to keep everything.</p>' +
-                '<div id="bkMirrorConfirm" hidden><label class="v-label" for="bkMirrorType">Type REMOVE to confirm</label><input class="v-input" id="bkMirrorType" autocomplete="off"></div></div>' : '') +
-            '<p class="v-small v-muted">Nothing on the server is changed. Keep this page open until it finishes; if it stops, run it again and it continues.</p>';
-        var body = X.el('<div>' + html + '</div>');
-        var mirror = body.querySelector('#bkMirror');
-        var useServer = body.querySelector('#bkUseServer');
-        if (mirror) mirror.onchange = function () { body.querySelector('#bkMirrorConfirm').hidden = !mirror.checked; };
-        if (!plan.upload && !plan.replace && !plan.conflicts.length && !plan.unreadable && !(plan.removeFiles.length || plan.removeClients.length)) {
-            return X.modal({ title: plan.folderIssues && plan.folderIssues.length ? 'Nothing to copy from the folders that could be read' : 'The vault already matches the server', body: body, actions: [{ label: 'Close', value: true }] })
-                .then(function () { return { mirror: false, nothing: true }; });
-        }
-        return X.modal({ title: plan.retry ? 'Retry the failed copies to the vault?' : 'Copy the office server to the vault?', body: body, wide: true, actions: [
-            { label: 'Cancel', cls: 'v-btn--ghost', value: false },
-            { label: '<i class="fas fa-upload"></i> Start copying', id: 'bkUpGo', value: function () { return { mirror: !!(mirror && mirror.checked), useServer: !!(useServer && useServer.checked) }; },
-                onClick: function () {
-                    if (mirror && mirror.checked && body.querySelector('#bkMirrorType').value.trim().toUpperCase() !== 'REMOVE') {
-                        X.toast('Type REMOVE to confirm moving vault files that are not on the server to the vault trash.', true);
-                        body.querySelector('#bkMirrorType').focus();
-                        return false;
-                    }
-                } }
+    /* ---------------------------------------------------------------
+       UP: office server -> vault, one client folder at a time.
+       For each client folder: read it on the server, list it in the vault (one call), compare, copy what is new
+       or changed, note it in the record, then the next one. Nothing is listed all at once, so a big drive never
+       times out. If it stops, the next run carries on; client folders that did not change on the server since
+       their last copy are skipped. Nothing on the server is changed and nothing in the vault is deleted
+       (a replaced vault file keeps its previous version in Google Drive’s version history).
+       --------------------------------------------------------------- */
+    function askUpOptions() {
+        var X = V();
+        var body = X.el('<div class="v-bk-start"><p>Goes through the office server one client folder at a time: compares it with the vault, copies what is new or changed, then moves on to the next. ' +
+            'Nothing on the server is changed and nothing in the vault is deleted. When a vault file is replaced, its previous version stays in Google Drive’s version history. ' +
+            'Keep this page open; if it stops, run it again and it carries on where it stopped.</p>' +
+            '<label class="v-check"><input type="checkbox" id="bkUseServer"> <span>When a file was changed both on the server and in the vault, use the server copy <span class="v-muted v-small">(otherwise both are left as they are and listed at the end)</span></span></label>' +
+            '<label class="v-check"><input type="checkbox" id="bkFull"> <span>Check every client folder again <span class="v-muted v-small">(slower; normally client folders that have not changed on the server since their last copy are skipped)</span></span></label>' +
+            '<label class="v-check"><input type="checkbox" id="bkMirror"> <span>At the end, offer to move vault files that are not on the server to the vault trash <span class="v-muted v-small">(checks every client folder; you confirm before anything is moved)</span></span></label>' +
+            '<label class="v-check"><input type="checkbox" id="bkDry"> <span>Only check, don’t copy anything <span class="v-muted v-small">(shows what would be copied)</span></span></label></div>');
+        return X.modal({ title: 'Copy the office server to the vault', body: body, wide: true, actions: [
+            { label: 'Cancel', cls: 'v-btn--ghost', value: null },
+            { label: '<i class="fas fa-upload"></i> Start', id: 'bkUpGo', value: function () {
+                var v = function (id) { return !!body.querySelector('#' + id).checked; };
+                return { useServer: v('bkUseServer'), full: v('bkFull'), mirror: v('bkMirror'), dry: v('bkDry') };
+            } }
         ] });
     }
 
-    async function executeUp(run, plan) {
-        var X = V();
-        var sends = function (it) { return it.how === 'new' || it.how === 'replace'; };
-        var todo = [];
-        plan.pcs.forEach(function (pc) { pc.items.forEach(function (it) { if (sends(it)) todo.push(it); }); });
-        run.total = todo.length;
-        run.bytesTotal = todo.reduce(function (a, it) { return a + it.file.size; }, 0);
-        var lastSave = Date.now(), pending = {};
-        var record = function (pc, it, r) {
-            var c = pc.client, rec = pc.rec;
-            var want = (pc.scope === 'clients' ? [c.name] : []).concat(it.parts).map(safeName).join('/');
-            Object.keys(rec.files).forEach(function (id) { if (id !== r.id && lower(rec.files[id].p) === lower(it.localPath)) delete rec.files[id]; });
-            rec.files[r.id] = { p: it.localPath, d: want, m: r.md5, s: r.size, ls: it.file.size, lm: it.file.lastModified, c: c.id };
-            delete rec.upFailed[lower(it.localPath)];
-        };
-        var fail = function (pc, it, msg) {
-            run.failed++;
-            pc.rec.upFailed[lower(it.localPath)] = { p: it.localPath, e: msg, t: nowIso() };
-            issue(run, 'failed', pc.scope, it.localPath, msg);
-            logRow(run, pc.scope, 'Failed', it.localPath, it.file.size, msg);
-        };
-        var order = plan.pcs.slice().sort(function (a, b) { return (a.scope === 'office') - (b.scope === 'office'); });
-        for (var ci = 0; ci < order.length && !B.stop; ci++) {
-            var pc = order[ci];
-            if (pc.client) pc.items.forEach(function (it) { if (it.how === 'same' && it.cloud) record(pc, it, { id: it.cloud.id, md5: it.cloud.fp || it.cloud.md5, size: it.cloud.size }); });
-            var items = pc.items.filter(sends);
-            if (!items.length) continue;
-            if (!pc.client) {
-                run.phase = 'Creating “' + pc.name + '” in the vault…'; paint(true);
-                try {
-                    var made = await X.api(pc.scope === 'office' ? 'createOffice' : 'createClient', { name: pc.name, sizeHint: pc.bytes, pending: pending });
-                    pc.client = made.client;
-                    if (!X.S.clients.some(function (c) { return c.id === made.client.id; })) X.S.clients.push(made.client);
-                    logRow(run, pc.scope, 'New ' + (pc.scope === 'office' ? 'office space' : 'client folder') + ' in vault (' + (made.drive || X.driveLabel(made.client.driveId)) + ')', pc.name, pc.bytes);
-                } catch (err) {
-                    items.forEach(function (it) { fail(pc, it, err.message); run.done++; });
-                    continue;
+    function startUp(opts) {
+        opts = opts || {};
+        if (B.running || B.waiting) { V().toast('A backup is already running.', true); return Promise.resolve(); }
+        var ask = opts.only ? Promise.resolve({ useServer: false, full: true, mirror: false, dry: false }) : askUpOptions();
+        return ask.then(function (o) {
+            if (!o) return;
+            o.only = opts.only || null;
+            var kind = o.dry ? 'upcheck' : 'up';
+            var label = opts.only ? 'Failed copies to the vault retried' : o.dry ? 'Check: what would be copied to the vault' : 'Office server copied to the vault';
+            return withRun(kind, label, opts.scopes || null, function (run, scopes) { return upRun(run, scopes, o); }, { gesture: true });
+        });
+    }
+
+    async function upRun(run, scopes, o) {
+        var X = V(), S = X.S;
+        run.phase = 'Checking the drives…'; paint(true);
+        await X.refreshAll();
+        var old = S.drives.filter(function (d) { return d.online !== false && Number(d.v) < 6; });
+        if (old.length) throw new Error(old.map(function (d) { return d.label; }).join(', ') + ' still run an older agent. Update the agents to version 6 first (see “Updating to version 6” in the guide).');
+        var t = run.up = { upload: 0, uploadBytes: 0, replace: 0, replaceBytes: 0, same: 0, unchanged: 0, conflicts: [], keptDeleted: 0, vaultNewer: 0,
+            newClients: 0, removeFiles: [], removeClients: [], unreadable: 0, clientsFailed: 0, pending: {} };
+        run.clientsTotal = 0; run.clientsDone = 0; run.recent = []; run.step = null; run.dry = !!o.dry;
+        var lists = [];
+        for (var si = 0; si < scopes.length; si++) {
+            var sc = scopes[si];
+            run.phase = 'Reading the ' + sc.label + ' folder…'; paint(true);
+            sc.rec = run.recs[sc.key] = await loadRecord(sc.disk);
+            sc.rec.upFailed = sc.rec.upFailed || {};
+            sc.rec.sig = sc.rec.sig || {};
+            var l = await listServer(sc);
+            var only = o.only ? (o.only[sc.key] || {}) : null;
+            if (only) {
+                var keys = Object.keys(only);
+                l.groups = l.groups.filter(function (g) { return sc.key === 'office' || keys.some(function (p) { return p.indexOf(lower(g.name) + '/') === 0; }); });
+            } else l.loose.forEach(function (n) { issue(run, 'loose', sc.key, n); });
+            run.clientsTotal += l.groups.length;
+            lists.push({ sc: sc, list: l, only: only });
+        }
+        var lastSave = Date.now();
+        for (var li = 0; li < lists.length; li++) {
+            var sc2 = lists[li].sc, groups = lists[li].list.groups;
+            var ctx = { sc: sc2, rec: sc2.rec, only: lists[li].only, recByPath: {}, clientByName: {}, office: null };
+            Object.keys(sc2.rec.files).forEach(function (id) { ctx.recByPath[lower(sc2.rec.files[id].p)] = id; });
+            S.clients.forEach(function (c) { if (c.status !== 'missing' && c.kind !== 'office') ctx.clientByName[lower(c.name.trim())] = c; });
+            ctx.office = S.clients.filter(function (c) { return c.kind === 'office' && c.status !== 'missing'; })[0] || null;
+            for (var gi = 0; gi < groups.length; gi++) {
+                if (B.stop) throw stopErr();
+                await upClient(run, o, ctx, groups[gi]);
+                run.clientsDone++;
+                paint(true);
+                if (!o.dry && Date.now() - lastSave > SAVE_EVERY) {
+                    lastSave = Date.now();
+                    if (run.step) { run.step.stage = 'save'; paint(true); }
+                    await X.flushSizes(); await saveRecord(sc2.disk, sc2.rec);
                 }
             }
-            var c = pc.client;
-            run.phase = 'Copying “' + pc.name + '” to the vault…'; paint(true);
+            if (o.mirror && !o.only && sc2.key === 'clients') {
+                var names = {};
+                groups.forEach(function (g) { names[lower(g.name.trim())] = 1; });
+                S.clients.forEach(function (c) { if (c.status === 'ok' && c.kind !== 'office' && !names[lower(c.name.trim())]) t.removeClients.push(c); });
+            }
+        }
+        if (t.unchanged) issue(run, 'unchanged', null, t.unchanged + ' folder' + (t.unchanged === 1 ? '' : 's'),
+            'Not changed on the server since their last copy, so not checked again. Tick “Check every client folder again” to check them anyway.');
+        t.conflicts.forEach(function (it) {
+            if (o.useServer) issue(run, 'bothused', it.scope, it.localPath);
+            else issue(run, 'conflict', it.scope, it.localPath, 'Changed on the server and in the vault. Both copies were left as they are. To use the server copy, run this again with “use the server copy” ticked.');
+        });
+        run.step = null;
+        run.phase = 'Saving the backup records…'; paint(true);
+        await X.flushSizes();
+        if (!o.dry) {
+            for (var r = 0; r < lists.length; r++) { await saveRecord(lists[r].sc.disk, lists[r].sc.rec); run.saved[lists[r].sc.key] = true; }
+        }
+        if (o.dry) { showCheck(t); return; }
+        if (o.mirror && !B.stop) await offerRemovals(run, t);
+    }
+
+    /* One client folder: read it on the server, list it in the vault, compare, copy, record. */
+    async function upClient(run, o, ctx, g) {
+        var X = V(), sc = ctx.sc, k = sc.key, rec = ctx.rec, t = run.up;
+        var name = k === 'office' ? 'Office data' : g.name.trim();
+        var c = k === 'office' ? ctx.office : ctx.clientByName[lower(name)] || null;
+        run.phase = o.dry ? 'Checking the office server against the vault (nothing is copied)' : 'Copying the office server to the vault, one folder at a time';
+        run.step = { name: name, office: k === 'office', stage: 'read', n: 0, of: 0, bytes: 0, bytesOf: 0 };
+        run.current = '';
+        var done = function (text, kind) {
+            run.recent.unshift({ name: name, text: text, kind: kind || '' });
+            run.recent.length = Math.min(run.recent.length, 6);
+        };
+        paint(true);
+        var unread = [];
+        await readGroup(sc, g, run, unread);
+        unread.forEach(function (u) { issue(run, 'unreadable', k, u.path, u.note); });
+        t.unreadable += unread.length;
+        var sig = folderSig(g), sigKey = lower(name);
+        if (c && !o.full && !o.mirror && !ctx.only && !unread.length && rec.sig[sigKey] === sig) {
+            t.unchanged++; g.files = null; run.current = '';
+            done('not changed on the server since its last copy, skipped', 'idle');
+            return;
+        }
+
+        // the vault side
+        var cloud = [];
+        if (c) {
+            var d = X.driveOf(c.driveId);
+            if (c.status === 'moving') { issue(run, 'failed', k, name, 'Being moved to another drive, so it was skipped this time. Run this again after the move.'); t.clientsFailed++; done('being moved to another drive, skipped this time', 'bad'); return; }
+            if (!d || d.online === false) { issue(run, 'drive', k, name, (d ? d.label : 'Its drive') + ' could not be reached, so it was skipped this time.'); t.clientsFailed++; done('its drive could not be reached, skipped this time', 'bad'); return; }
+            run.step.stage = 'list'; run.step.drive = d.label; paint(true);
+            try { cloud = await vaultClient(c); }
+            catch (err) {
+                if (err.stopped) throw err;
+                issue(run, 'failed', k, name, 'Could not list it in the vault: ' + err.message + '. It is tried again on the next run.');
+                t.clientsFailed++;
+                done('could not be listed in the vault, tried again next run', 'bad');
+                return;
+            }
+        } else {
+            run.step.stage = 'list'; run.step.drive = 'new client'; paint(true);
+            t.newClients++;
+        }
+
+        // compare
+        run.step.stage = 'compare'; run.step.n = 0; run.step.of = 0; paint(true);
+        var byId = {}, byName = {}, matched = {}, items = [], hashList = [], conflictsHere = 0;
+        cloud.forEach(function (f) { byId[f.id] = f; var key = lower(f.parts.join('/')); if (!byName[key]) byName[key] = f; });
+        g.files.forEach(function (lf) {
+            var localPath = (k === 'clients' ? [g.name] : []).concat(lf.parts).join('/');
+            if (ctx.only && !ctx.only[lower(localPath)]) return;
+            var item = { scope: k, rel: lf.parts.join('/'), parts: lf.parts, file: lf.file, localPath: localPath, how: 'new' };
+            var rid = ctx.recByPath[lower(localPath)];
+            var e = rid && rec.files[rid];
+            var untouched = e && e.ls === lf.file.size && e.lm === lf.file.lastModified;
+            if (e) {
+                var cf = byId[rid];
+                if (e.g || !cf) {
+                    if (untouched) { item.how = 'skip'; t.keptDeleted++; items.push(item); return; }
+                } else {
+                    matched[cf.id] = 1;
+                    item.cloud = cf;
+                    var vaultChanged = cf.fp !== e.m;
+                    if (untouched && !vaultChanged) item.how = 'same';
+                    else if (untouched) { item.how = 'skip'; t.vaultNewer++; }
+                    else if (!vaultChanged) item.how = cf.md5 ? 'replace' : 'new';
+                    else { item.how = o.useServer ? 'replace' : 'skip'; t.conflicts.push(item); conflictsHere++; }
+                    items.push(item);
+                    return;
+                }
+            }
+            var bn = byName[lower(item.rel)];
+            if (bn && !matched[bn.id] && !(rec.files[bn.id] && lower(rec.files[bn.id].p) !== lower(localPath))) {
+                matched[bn.id] = 1;
+                item.cloud = bn;
+                if (!bn.md5) item.how = 'new';
+                else if (bn.size === lf.file.size) { item.how = 'hash'; hashList.push(item); }
+                else item.how = 'replace';
+            }
+            items.push(item);
+        });
+        if (hashList.length) {
+            var n = 0;
+            run.step.of = hashList.length; paint(true);
+            await pool(hashList, 3, async function (it) {
+                try { it.md5 = await md5OfFile(it.file); }
+                catch (err) {
+                    if (err.stopped) throw err;
+                    it.how = 'unreadable';
+                    t.unreadable++;
+                    unread.push(it);
+                    issue(run, 'unreadable', it.scope, it.localPath, unreadableNote(it.localPath, err));
+                    return;
+                }
+                it.how = it.md5 === it.cloud.md5 ? 'same' : 'replace';
+                run.step.n = ++n; paint();
+            });
+        }
+        var sends = items.filter(function (it) { return it.how === 'new' || it.how === 'replace'; });
+        items.forEach(function (it) {
+            if (it.how === 'same') { t.same++; run.same++; }
+            else if (it.how === 'replace') { t.replace++; t.replaceBytes += it.file.size; }
+            else if (it.how === 'new') { t.upload++; t.uploadBytes += it.file.size; }
+        });
+        if (o.mirror && c && !unread.length) cloud.forEach(function (f) { if (!matched[f.id] && f.md5) t.removeFiles.push({ scope: k, client: c, file: f }); });
+        var cnt = { up: 0, rep: 0, same: 0 };
+        items.forEach(function (it) { if (it.how === 'new') cnt.up++; else if (it.how === 'replace') cnt.rep++; else if (it.how === 'same') cnt.same++; });
+        if (o.dry) {
+            g.files = null; run.current = '';
+            done(cnt.up || cnt.rep ? 'would copy ' + cnt.up + (cnt.rep ? ', replace ' + cnt.rep : '') + (cnt.same ? ' · ' + cnt.same + ' already the same' : '') : (cnt.same ? 'already up to date (' + cnt.same + ' files)' : 'nothing to copy'), cnt.up || cnt.rep ? '' : 'idle');
+            return;
+        }
+
+        // copy
+        var failedHere = 0, doneNew = 0, doneRep = 0;
+        var record = function (it, r) {
+            var want = (k === 'clients' ? [c.name] : []).concat(it.parts).map(safeName).join('/');
+            var old = ctx.recByPath[lower(it.localPath)];
+            if (old && old !== r.id) delete rec.files[old];
+            rec.files[r.id] = { p: it.localPath, d: want, m: r.md5, s: r.size, ls: it.file.size, lm: it.file.lastModified, c: c.id };
+            ctx.recByPath[lower(it.localPath)] = r.id;
+            delete rec.upFailed[lower(it.localPath)];
+        };
+        var fail = function (it, msg) {
+            failedHere++;
+            run.failed++;
+            rec.upFailed[lower(it.localPath)] = { p: it.localPath, e: msg, t: nowIso() };
+            issue(run, 'failed', k, it.localPath, msg);
+            logRow(run, k, 'Failed', it.localPath, it.file.size, msg);
+        };
+        run.step.stage = 'copy'; run.step.n = 0; run.step.of = sends.length;
+        run.step.bytes = 0; run.step.bytesOf = sends.reduce(function (a, it) { return a + it.file.size; }, 0);
+        paint(true);
+        if (sends.length && !c) {
+            run.current = 'Creating it in the vault…'; paint(true);
+            try {
+                var made = await X.api(k === 'office' ? 'createOffice' : 'createClient', { name: name, sizeHint: g.bytes, pending: t.pending });
+                c = made.client;
+                if (k === 'office') ctx.office = c; else ctx.clientByName[lower(name)] = c;
+                if (!X.S.clients.some(function (x) { return x.id === c.id; })) X.S.clients.push(c);
+                logRow(run, k, 'New ' + (k === 'office' ? 'office space' : 'client folder') + ' in vault (' + (made.drive || X.driveLabel(c.driveId)) + ')', name, g.bytes);
+            } catch (err) {
+                sends.forEach(function (it) { fail(it, err.message); });
+                g.files = null;
+                done('could not be created in the vault: ' + err.message, 'bad');
+                return;
+            }
+        }
+        if (c) items.forEach(function (it) { if (it.how === 'same' && it.cloud) record(it, { id: it.cloud.id, md5: it.cloud.fp || it.cloud.md5, size: it.cloud.size }); });
+        if (sends.length) {
             var folders = {};
             var folderOf = function (parts) {
                 var key = '', p = Promise.resolve(c.folderId);
-                parts.forEach(function (name) {
-                    key += '/' + lower(name);
+                parts.forEach(function (nm) {
+                    key += '/' + lower(nm);
                     var kk = key;
                     p = p.then(function (pid) {
                         if (!folders[kk]) {
-                            folders[kk] = X.makeFolder(c, pid, name, true).then(function (r) { return r.id; });
+                            folders[kk] = X.makeFolder(c, pid, nm, true).then(function (r) { return r.id; });
                             folders[kk].catch(function () { delete folders[kk]; });
                         }
                         return folders[kk];
@@ -1172,59 +1243,105 @@
                 });
                 return p;
             };
-            await pool(items, X.direct(c) ? X.UPLOAD_JOBS : PARALLEL, async function (it) {
-                run.current = where(pc.scope, it.localPath); paint();
-                var sentNow = 0;      // several files upload at once: each adds only its own progress
+            var sent = 0;
+            await pool(sends, X.direct(c) ? X.UPLOAD_JOBS : PARALLEL, async function (it) {
+                ++sent;
+                run.current = it.rel; paint();
+                var sentNow = 0;
                 try {
                     var fid = await folderOf(it.parts.slice(0, -1));
                     var r = await X.uploadOne({ client: c, folderId: fid, file: it.file, name: it.parts[it.parts.length - 1],
                         fileId: it.how === 'replace' ? it.cloud.id : '', oldSize: it.how === 'replace' ? it.cloud.size : 0,
-                        onProgress: function (sent) { run.bytesDone += sent - sentNow; sentNow = sent; paint(); } });
+                        onProgress: function (b) { run.step.bytes += b - sentNow; sentNow = b; paint(); } });
                     if (!r.md5) r.md5 = it.md5 || await md5OfFile(it.file);
-                    record(pc, it, r);
-                    pending[c.driveId] = (pending[c.driveId] || 0) + (it.file.size - (it.how === 'replace' ? it.cloud.size : 0));
+                    record(it, r);
+                    t.pending[c.driveId] = (t.pending[c.driveId] || 0) + (it.file.size - (it.how === 'replace' ? it.cloud.size : 0));
                     run.copied++; run.copiedBytes += it.file.size;
-                    logRow(run, pc.scope, it.how === 'replace' ? 'Replaced in vault (previous version kept in Google Drive)' : 'Copied to vault', it.localPath, it.file.size);
+                    if (it.how === 'replace') doneRep++; else doneNew++;
+                    logRow(run, k, it.how === 'replace' ? 'Replaced in vault (previous version kept in Google Drive)' : 'Copied to vault', it.localPath, it.file.size);
                 } catch (err) {
                     if (err.stopped) throw err;
-                    fail(pc, it, err.message);
+                    fail(it, err.message);
                 }
-                run.bytesDone += it.file.size - sentNow;
-                run.done++;
+                run.step.bytes += it.file.size - sentNow;
+                run.step.n++;
                 paint();
-                if (Date.now() - lastSave > SAVE_EVERY) { lastSave = Date.now(); await saveRecord(new Disk(B.f[pc.scope].h), pc.rec); }
             });
         }
-        if (plan.mirror && !B.stop) {
-            run.phase = 'Moving vault files that are not on the server to the vault trash…'; paint(true);
-            for (var i = 0; i < plan.removeFiles.length && !B.stop; i++) {
-                var rf = plan.removeFiles[i], rp = rf.file.parts.join('/');
-                try {
-                    await X.api('deleteItem', { clientId: rf.client.id, id: rf.file.id, name: rp, reason: 'Not on the office server (copy server to vault)' });
-                    issue(run, 'removed', rf.scope, (rf.scope === 'clients' ? rf.client.name + '/' : '') + rp);
-                    logRow(run, rf.scope, 'Moved to vault trash (not on server)', (rf.scope === 'clients' ? rf.client.name + '/' : '') + rp, rf.file.size);
-                } catch (err) { issue(run, 'failed', rf.scope, rp, err.message); }
-            }
-            for (var j = 0; j < plan.removeClients.length && !B.stop; j++) {
-                var rc = plan.removeClients[j];
-                try {
-                    await X.api('deleteClient', { clientId: rc.id, confirm: rc.name, reason: 'Not on the office server (copy server to vault)' });
-                    issue(run, 'removed', 'clients', rc.name + ' (whole client folder)');
-                    logRow(run, 'clients', 'Client folder moved to vault trash (not on server)', rc.name, rc.sizeBytes);
-                } catch (err) { issue(run, 'failed', 'clients', rc.name, err.message); }
-            }
+        var parts = [];
+        if (doneNew) parts.push('copied ' + doneNew);
+        if (doneRep) parts.push('replaced ' + doneRep);
+        if (cnt.same) parts.push(cnt.same + ' already the same');
+        if (failedHere) parts.push(failedHere + ' failed');
+        if (unread.length) parts.push(unread.length + ' could not be read');
+        if (conflictsHere && !o.useServer) parts.push(conflictsHere + ' changed in both places (left as they are)');
+        done(parts.length ? parts.join(' · ') : 'nothing to copy', failedHere || unread.length ? 'bad' : (sends.length ? 'ok' : 'idle'));
+        // remember this folder as copied, unless something in it still needs attention
+        if (!B.stop && !failedHere && !unread.length && !(conflictsHere && !o.useServer) && !ctx.only) rec.sig[sigKey] = sig;
+        g.files = null;
+        run.current = '';
+    }
+
+    /* "Only check": what a real run would do. */
+    function showCheck(t) {
+        var X = V();
+        var line = function (n, label, extra) {
+            label = label.replace(/\{([^|}]*)\|([^}]*)\}/g, function (m, one, many) { return n === 1 ? one : many; });
+            return '<li><span class="v-bk-n">' + n.toLocaleString('en-IN') + '</span> ' + label + (extra ? ' <span class="v-muted">' + extra + '</span>' : '') + '</li>';
+        };
+        var body = X.el('<div><ul class="v-bk-plan">' +
+            line(t.upload, '{file|files} would be copied to the vault', X.bytes(t.uploadBytes)) +
+            (t.replace ? line(t.replace, '{file|files} would replace a different vault copy', X.bytes(t.replaceBytes) + ' · the vault keeps the previous version') : '') +
+            line(t.same, '{file is|files are} already the same') +
+            (t.newClients ? line(t.newClients, 'new client {folder|folders} would be created in the vault') : '') +
+            (t.unchanged ? line(t.unchanged, 'client {folder|folders} not changed on the server since their last copy (not checked)') : '') +
+            (t.conflicts.length ? line(t.conflicts.length, '{file was|files were} changed both on the server and in the vault') : '') +
+            (t.vaultNewer ? line(t.vaultNewer, '{file is|files are} newer in the vault', '(the next backup brings them to the server)') : '') +
+            (t.keptDeleted ? line(t.keptDeleted, '{file was|files were} deleted or renamed in the vault and are only kept on the server', '(not copied back)') : '') +
+            (t.unreadable ? line(t.unreadable, '{item|items} on the server could not be read', '(listed in the report)') : '') +
+            (t.removeFiles.length || t.removeClients.length ? line(t.removeFiles.length, 'vault {file is|files are} not on the server' + (t.removeClients.length ? ', and ' + t.removeClients.length + ' client folder(s)' : '')) : '') +
+            '</ul><p class="v-small v-muted">Nothing was copied or changed. Run it without “Only check” to copy.</p></div>');
+        X.modal({ title: 'What would be copied to the vault', body: body, wide: true, actions: [{ label: 'Close', value: true }] });
+    }
+
+    /* "Make the vault match the server": only after a full, clean run, and only with a typed confirmation. */
+    async function offerRemovals(run, t) {
+        var X = V(), esc = X.esc;
+        if (t.unreadable || t.clientsFailed) {
+            issue(run, 'folder', null, 'Make the vault match the server', 'Not offered this time, because some items on the server could not be read or some client folders could not be checked. Nothing in the vault was removed.');
+            return;
         }
-        run.phase = 'Saving the backup records…'; paint(true);
-        await X.flushSizes();
-        var done = {};
-        for (var p = 0; p < plan.pcs.length; p++) {
-            var s = plan.pcs[p].scope;
-            if (done[s]) continue;
-            done[s] = 1;
-            await saveRecord(new Disk(B.f[s].h), plan.pcs[p].rec);
-            run.saved[s] = true;
+        if (!t.removeFiles.length && !t.removeClients.length) return;
+        var body = X.el('<div><p>These are in the vault but not on the office server. They can be moved to the <strong>vault trash</strong> (restore them from the Storage page for 30 days). Google Docs created in the vault are never removed.</p><ul class="v-bk-plan">' +
+            (t.removeFiles.length ? '<li><span class="v-bk-n">' + t.removeFiles.length + '</span> file(s): ' + t.removeFiles.slice(0, 6).map(function (r) { return esc(where(r.scope, (r.scope === 'clients' ? r.client.name + '/' : '') + r.file.parts.join('/'))); }).join(', ') + (t.removeFiles.length > 6 ? '…' : '') + '</li>' : '') +
+            (t.removeClients.length ? '<li><span class="v-bk-n">' + t.removeClients.length + '</span> whole client folder(s): ' + t.removeClients.slice(0, 6).map(function (c) { return esc(c.name); }).join(', ') + (t.removeClients.length > 6 ? '…' : '') + '</li>' : '') +
+            '</ul><label class="v-label" for="bkMirrorType">Type REMOVE to move them to the vault trash</label><input class="v-input" id="bkMirrorType" autocomplete="off"></div>');
+        B.running = null; B.waiting = true; X.S.busy--; renderChip(); render();
+        var go = await X.modal({ title: 'Remove what is not on the server?', body: body, wide: true, actions: [
+            { label: 'Keep everything', cls: 'v-btn--ghost', value: false },
+            { label: 'Move to vault trash', id: 'bkRemoveGo', value: true, onClick: function () {
+                if (body.querySelector('#bkMirrorType').value.trim().toUpperCase() !== 'REMOVE') { X.toast('Type REMOVE to confirm.', true); body.querySelector('#bkMirrorType').focus(); return false; }
+            } }
+        ] });
+        X.S.busy++; B.running = run; B.waiting = false;
+        if (!go) return;
+        run.phase = 'Moving vault files that are not on the server to the vault trash…'; paint(true);
+        for (var i = 0; i < t.removeFiles.length && !B.stop; i++) {
+            var rf = t.removeFiles[i], rp = rf.file.parts.join('/');
+            try {
+                await X.api('deleteItem', { clientId: rf.client.id, id: rf.file.id, name: rp, reason: 'Not on the office server (copy server to vault)' });
+                issue(run, 'removed', rf.scope, (rf.scope === 'clients' ? rf.client.name + '/' : '') + rp);
+                logRow(run, rf.scope, 'Moved to vault trash (not on server)', (rf.scope === 'clients' ? rf.client.name + '/' : '') + rp, rf.file.size);
+            } catch (err) { issue(run, 'failed', rf.scope, rp, err.message); }
         }
-        if (B.stop) throw stopErr();
+        for (var j = 0; j < t.removeClients.length && !B.stop; j++) {
+            var rc = t.removeClients[j];
+            try {
+                await X.api('deleteClient', { clientId: rc.id, confirm: rc.name, reason: 'Not on the office server (copy server to vault)' });
+                issue(run, 'removed', 'clients', rc.name + ' (whole client folder)');
+                logRow(run, 'clients', 'Client folder moved to vault trash (not on server)', rc.name, rc.sizeBytes);
+            } catch (err) { issue(run, 'failed', 'clients', rc.name, err.message); }
+        }
     }
 
     function cleanUp() {
@@ -1351,7 +1468,8 @@
         var needPerm = ORDER.some(function (k) { return B.f[k].h && B.f[k].perm === 'prompt'; });
         if (B.running) {
             var r = B.running;
-            label = '<i class="fas fa-spinner fa-spin"></i> ' + (r.total ? 'Copying ' + Math.min(r.done + 1, r.total) + ' of ' + r.total : 'Checking the server…');
+            label = '<i class="fas fa-spinner fa-spin"></i> ' + (r.clientsTotal ? (r.dry ? 'Checking' : 'To vault') + ': folder ' + Math.min(r.clientsDone + 1, r.clientsTotal) + ' of ' + r.clientsTotal :
+                r.total ? 'Copying ' + Math.min(r.done + 1, r.total) + ' of ' + r.total : 'Checking the server…');
             cls += ' run';
         } else if (needPerm) {
             label = '<i class="fas fa-lock-open"></i> Click to allow server access'; cls += ' warn';
@@ -1367,12 +1485,70 @@
         text.innerHTML = label;
     }
 
+    var STAGES = [['read', 'Read on the server'], ['list', 'List in the vault'], ['compare', 'Compare'], ['copy', 'Copy to the vault']];
+    function stageFrac(st) {
+        if (!st) return 0;
+        if (st.stage === 'read') return 0.05;
+        if (st.stage === 'list') return 0.15;
+        if (st.stage === 'compare') return 0.25 + (st.of ? 0.15 * st.n / st.of : 0);
+        if (st.stage === 'copy') return 0.4 + 0.6 * (st.bytesOf ? st.bytes / st.bytesOf : (st.of ? st.n / st.of : 0));
+        return 0.98;
+    }
+    function renderClientStep(r) {
+        var X = V(), esc = X.esc, st = r.step, box = $('bkClient'), rec = $('bkRecent');
+        if (!box) return;
+        box.hidden = !st;
+        if (st) {
+            var at = STAGES.map(function (s) { return s[0]; }).indexOf(st.stage === 'save' ? 'copy' : st.stage);
+            var chips = STAGES.map(function (s, i) {
+                if (r.dry && s[0] === 'copy') return '<span class="v-bk-stage off">Copy (not in a check)</span>';
+                var cls = i < at || st.stage === 'save' ? 'done' : i === at ? 'now' : '';
+                return '<span class="v-bk-stage ' + cls + '">' + (cls === 'done' ? '<i class="fas fa-check"></i> ' : cls === 'now' ? '<i class="fas fa-circle-notch fa-spin"></i> ' : '') + s[1] + '</span>';
+            }).join('<i class="fas fa-chevron-right v-bk-sep"></i>');
+            var what = st.stage === 'read' ? 'Reading it on the office server: ' + st.n.toLocaleString('en-IN') + ' files so far' :
+                st.stage === 'list' ? (st.drive === 'new client' ? 'New client: not in the vault yet' : 'Listing it in the vault (' + esc(st.drive) + ')…') :
+                    st.stage === 'compare' ? (st.of ? 'Comparing by fingerprint: ' + st.n + ' of ' + st.of + ' file' + (st.of === 1 ? '' : 's') : 'Comparing with the vault…') :
+                        st.stage === 'copy' ? (st.of ? 'Copying ' + st.n + ' of ' + st.of + ' file' + (st.of === 1 ? '' : 's') + ' · ' + X.bytes(st.bytes) + ' of ' + X.bytes(st.bytesOf) : 'Nothing to copy') :
+                            'Saving the backup record on the server…';
+            var inner = Math.round(stageFrac(st) * 100);
+            box.innerHTML = '<div class="v-bk-client-head"><span class="v-muted v-small">Now</span> <span class="v-bk-client-name">' + esc(st.name) + '</span>' +
+                (st.office ? '' : ' <span class="v-muted v-small">' + (r.clientsDone + 1) + ' of ' + r.clientsTotal + '</span>') + '</div>' +
+                '<div class="v-bk-stages">' + chips + '</div>' +
+                '<div class="v-meter v-meter--thin"><span class="vault" style="width:' + inner + '%"></span></div>' +
+                '<div class="v-small v-muted">' + what + '</div>';
+        }
+        if (rec) {
+            rec.hidden = !(r.recent && r.recent.length);
+            if (!rec.hidden) rec.innerHTML = '<div class="v-small v-muted">Just finished</div><ul>' + r.recent.map(function (x) {
+                return '<li class="' + x.kind + '"><i class="fas ' + (x.kind === 'bad' ? 'fa-triangle-exclamation' : x.kind === 'idle' ? 'fa-minus' : 'fa-check') + '"></i> <span>' + esc(x.name) + '</span> <em>' + esc(x.text) + '</em></li>';
+            }).join('') + '</ul>';
+        }
+    }
+
     function renderProgress() {
         var box = $('bkProgress');
         if (!box) return;
         var r = B.running;
         box.hidden = !r;
-        if (!r) return;
+        if (!r) { if ($('bkClient')) { $('bkClient').hidden = true; $('bkRecent').hidden = true; } return; }
+        if (r.clientsTotal !== undefined) {
+            if (!B.stop) $('bkStop').disabled = false;
+            $('bkPhase').textContent = r.phase;
+            var X0 = V();
+            var pctAll = r.clientsTotal ? (r.clientsDone + stageFrac(r.step)) / r.clientsTotal * 100 : 0;
+            $('bkBar').style.width = Math.min(100, pctAll) + '%';
+            var mins = Math.max(0, Math.round((Date.now() - new Date(r.started).getTime()) / 60000));
+            $('bkCounts').innerHTML = (r.clientsTotal ? '<span><b>' + r.clientsDone + '</b> of ' + r.clientsTotal + ' folders done</span>' : '') +
+                (r.dry ? '' : '<span><b>' + r.copied.toLocaleString('en-IN') + '</b> file' + (r.copied === 1 ? '' : 's') + ' copied (' + X0.bytes(r.copiedBytes) + ')</span>') +
+                (r.same ? '<span><b>' + r.same.toLocaleString('en-IN') + '</b> already the same</span>' : '') +
+                (r.up && r.up.unchanged ? '<span><b>' + r.up.unchanged + '</b> folder' + (r.up.unchanged === 1 ? '' : 's') + ' unchanged</span>' : '') +
+                (r.failed ? '<span class="bad"><b>' + r.failed + '</b> failed</span>' : '') +
+                '<span>' + (mins < 1 ? 'started just now' : mins + ' min so far') + '</span>';
+            $('bkCurrent').textContent = r.step && r.step.stage === 'copy' && r.current ? r.current : (r.step ? '' : r.current || '');
+            renderClientStep(r);
+            return;
+        }
+        if ($('bkClient')) { $('bkClient').hidden = true; $('bkRecent').hidden = true; }
         if (!B.stop) $('bkStop').disabled = false;
         $('bkPhase').textContent = r.phase;
         var pct = r.bytesTotal ? r.bytesDone / r.bytesTotal * 100 : (r.total ? r.done / r.total * 100 : 0);

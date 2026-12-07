@@ -1820,7 +1820,12 @@
                 if (st.old) { html += head + '<p class="v-muted">This drive’s agent is an older version, so it has no size timer. Update it (guide: “Updating to version 5”).</p></div>'; return; }
                 var last = (st.runs || [])[0];
                 var lines = [];
-                lines.push(st.timer === true ? '<span class="v-badge ok">Size timer on</span> every ' + st.every + ' minutes' :
+                var night = st.night || [2, 8];
+                var hr = function (h) { return h === 0 ? '12 am' : h < 12 ? h + ' am' : h === 12 ? '12 pm' : (h - 12) + ' pm'; };
+                var istHour = Number(new Date().toLocaleString('en-US', { timeZone: 'Asia/Kolkata', hour: 'numeric', hour12: false })) % 24;
+                var inNight = istHour >= night[0] && istHour < night[1];
+                lines.push(st.timer === true ? '<span class="v-badge ok">Size timer on</span> at night only: once an hour from ' + hr(night[0]) + ' to ' + hr(night[1]) + ' (India time). Nothing runs during business hours.' +
+                    (st.oldTimer ? ' <span class="v-muted v-small">(switches from the old every-15-minutes timer on its next run)</span>' : '') :
                     st.timer === false ? '<span class="v-badge warn">Size timer off</span> In this drive’s agent script, run “setup” once and click Allow.' :
                         '<span class="v-badge warn">Needs permission</span> In this drive’s agent script, run “setup” once and click Allow.');
                 if (last) {
@@ -1828,11 +1833,9 @@
                     if (last.n) what += ' · ' + last.n + ' client folder' + (last.n === 1 ? '' : 's') + ' recounted';
                     lines.push('Last run: ' + ago(last.t) + ' · ' + what + ' · took ' + last.s + ' s');
                     if (last.e) lines.push('<span class="v-bk-warn-inline"><i class="fas fa-triangle-exclamation"></i> ' + esc(last.e) + ' (it tries again on the next run)</span>');
-                    if (st.timer === true) {
-                        var next = Math.max(0, Math.round((new Date(last.t).getTime() + st.every * 60000 - Date.now()) / 60000));
-                        lines.push('Next run: ' + (next <= 1 ? 'any moment' : 'in about ' + next + ' min'));
-                    }
-                } else if (st.timer === true) lines.push('First run: within ' + st.every + ' minutes');
+                    if (st.timer === true) lines.push('Next run: ' + (inNight ? 'within the hour' : 'tonight, between ' + hr(night[0]) + ' and ' + hr(night[0] + 1)));
+                } else if (st.timer === true) lines.push('First run: ' + (inNight ? 'within the hour' : 'tonight, between ' + hr(night[0]) + ' and ' + hr(night[0] + 1)));
+                lines.push('<span class="v-muted v-small">Changes made through the vault show at once. Changes made straight in Google Drive show after the next night’s run, or press “Recalculate sizes”.</span>');
                 if (st.todo) lines.push((st.started ? '' : 'First count: ') + st.todo + ' client folder' + (st.todo === 1 ? '' : 's') + ' still to count (continues on the next runs)');
                 var t = st.today || {};
                 lines.push('Today: timer ran ' + (Math.round((t.sec || 0) / 6) / 10) + ' min of its ' + Math.round(st.capSec / 60) + '-minute daily cap (Google allows 90) · ' + (t.runs || 0) + ' runs');
