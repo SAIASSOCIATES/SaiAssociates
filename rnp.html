@@ -1,0 +1,281 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="robots" content="noindex, nofollow"><!-- private: keep out of search results -->
+    <title>Receipts &amp; Payments | Sai Associates</title>
+    <link rel="icon" type="image/png" href="favicon.png">
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css">
+    <link href="https://fonts.googleapis.com/css2?family=Montserrat:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="assets/rnp.css">
+
+    <!-- =================================================================
+         SETTING: paste the web app URL of the Receipts & Payments script (ends with /exec)
+         This page is separate from SA Vault: its own script, its own sign-in.
+         ================================================================= -->
+    <script>
+        window.RNP_CONFIG = {
+            api: 'https://script.google.com/macros/s/AKfycbz3sFaHce6-mg6X_8dDNK9_On-rkMMKQM0nr6w657z3SQsAYOyct-0kkmf6Ufsypkt1/exec'
+        };
+    </script>
+</head>
+
+<body>
+    <!-- ===================== Sign in ===================== -->
+    <div class="v-login" id="vLogin">
+        <div class="v-login-card">
+            <div class="v-login-brand">
+                <img src="assets/sa-mark.png" alt="" width="54" height="54">
+                <div>
+                    <span class="v-login-name">Receipts &amp; Payments</span>
+                    <span class="v-login-sub">Sai Associates · day book</span>
+                </div>
+            </div>
+            <form id="vLoginForm" autocomplete="on" novalidate>
+                <h1 class="v-login-title">Sign in</h1>
+                <label class="v-label" for="vUser">Username</label>
+                <input class="v-input" id="vUser" name="username" autocomplete="username" required>
+                <label class="v-label" for="vPass">Password</label>
+                <div class="v-pass">
+                    <input class="v-input" id="vPass" name="password" type="password" autocomplete="current-password" required>
+                    <button type="button" class="v-eye" data-eye="vPass" aria-label="Show password"><i class="far fa-eye"></i></button>
+                </div>
+                <label class="v-check r-stay"><input type="checkbox" id="vStay" checked> <span>Stay signed in on this computer</span></label>
+                <button class="v-btn v-btn--block" type="submit" id="vLoginBtn"><i class="fas fa-right-to-bracket"></i> Sign in</button>
+            </form>
+            <div class="v-alert" id="vLoginAlert" role="alert"></div>
+            <a class="v-login-home" href="./"><i class="fas fa-arrow-left"></i> Back to Sai Associates</a>
+        </div>
+    </div>
+
+    <!-- ===================== App ===================== -->
+    <div class="v-app" id="vApp" hidden>
+        <aside class="v-side" id="vSide">
+            <div class="v-brand">
+                <img src="assets/sa-mark.png" alt="" width="38" height="38">
+                <div><span class="v-brand-name">R &amp; P</span><span class="v-brand-sub">Receipts &amp; payments</span></div>
+            </div>
+            <nav class="v-nav" aria-label="Receipts and payments">
+                <button class="v-nav-btn" data-view="entry"><i class="fas fa-pen-to-square"></i> New entry</button>
+                <button class="v-nav-btn" data-view="overview"><i class="fas fa-chart-column"></i> Overview</button>
+                <button class="v-nav-btn" data-view="reports"><i class="fas fa-file-lines"></i> Reports</button>
+                <button class="v-nav-btn" data-view="lists"><i class="fas fa-list"></i> Parties &amp; lists</button>
+                <button class="v-nav-btn" data-view="settings"><i class="fas fa-gear"></i> Settings</button>
+            </nav>
+            <div class="v-cap r-side-today" id="rSideToday">
+                <div class="v-cap-top"><span>Today</span><span id="rSideCount"></span></div>
+                <div class="r-side-row"><span>Received</span><span id="rSideIn">₹0</span></div>
+                <div class="r-side-row"><span>Paid</span><span id="rSideOut">₹0</span></div>
+            </div>
+            <div class="v-user">
+                <span class="v-user-ico"><i class="fas fa-user"></i></span>
+                <span class="v-user-name" id="vUserName"></span>
+                <button class="v-user-out" id="vSignOut" title="Sign out" aria-label="Sign out"><i class="fas fa-right-from-bracket"></i></button>
+            </div>
+        </aside>
+        <div class="v-scrim" id="vScrim"></div>
+
+        <main class="v-main" id="vMain">
+            <header class="v-top">
+                <button class="v-menu" id="vMenu" aria-label="Menu"><i class="fas fa-bars"></i></button>
+                <div class="v-top-title" id="vTopTitle">New entry</div>
+                <div class="r-sync" id="rSync" role="status" aria-live="polite"></div>
+            </header>
+
+            <!-- New entry -->
+            <section class="v-view" id="view-entry" hidden>
+                <form class="v-panel r-form" id="rForm" autocomplete="off" novalidate>
+                    <div class="r-form-head">
+                        <div class="r-type" role="radiogroup" aria-label="Receipt or payment">
+                            <button type="button" class="r-type-btn in" data-type="R" role="radio"><i class="fas fa-arrow-down"></i> Receipt <kbd>Alt R</kbd></button>
+                            <button type="button" class="r-type-btn out" data-type="P" role="radio"><i class="fas fa-arrow-up"></i> Payment <kbd>Alt P</kbd></button>
+                        </div>
+                        <div class="r-editing" id="rEditing" hidden><i class="fas fa-pen"></i> <span id="rEditingText"></span> <button type="button" class="v-link" id="rCancelEdit">Cancel</button></div>
+                    </div>
+                    <div class="r-grid">
+                        <div class="r-field r-date">
+                            <label class="v-label" for="rDate">Date</label>
+                            <input class="v-input" type="date" id="rDate" required>
+                            <div class="r-quick"><button type="button" class="r-chip" data-day="0">Today</button><button type="button" class="r-chip" data-day="-1">Yesterday</button></div>
+                        </div>
+                        <div class="r-field r-party">
+                            <label class="v-label" for="rParty">Party</label>
+                            <div class="r-combo" data-kind="party"><input class="v-input" id="rParty" placeholder="Type to search or add" role="combobox" aria-autocomplete="list" aria-expanded="false" spellcheck="false"></div>
+                            <div class="r-hint" id="rPartyHint"></div>
+                        </div>
+                        <div class="r-field r-amount">
+                            <label class="v-label" for="rAmount">Amount (₹)</label>
+                            <input class="v-input" id="rAmount" inputmode="decimal" placeholder="0">
+                            <div class="r-hint" id="rAmountHint"></div>
+                        </div>
+                        <div class="r-field r-wide">
+                            <label class="v-label">Mode</label>
+                            <div class="r-seg" id="rMode" role="radiogroup" aria-label="Mode"></div>
+                        </div>
+                        <div class="r-field r-wide" id="rAccountWrap">
+                            <label class="v-label">Account</label>
+                            <div class="r-seg" id="rAccount" role="radiogroup" aria-label="Account"></div>
+                        </div>
+                        <div class="r-field r-service">
+                            <label class="v-label" for="rService" id="rServiceLabel">Service</label>
+                            <div class="r-combo" data-kind="service"><input class="v-input" id="rService" placeholder="Type to search or add" role="combobox" aria-autocomplete="list" aria-expanded="false" spellcheck="false"></div>
+                        </div>
+                        <div class="r-field r-ref" id="rRefWrap" hidden>
+                            <label class="v-label" for="rRef" id="rRefLabel">Reference no.</label>
+                            <input class="v-input" id="rRef" placeholder="Optional">
+                        </div>
+                        <div class="r-field r-remark">
+                            <label class="v-label" for="rRemark">Remark</label>
+                            <input class="v-input" id="rRemark" placeholder="Optional">
+                        </div>
+                    </div>
+                    <div class="r-form-foot">
+                        <span class="v-muted v-small r-keys"><kbd>Enter</kbd> next field · <kbd>Ctrl Enter</kbd> save · <kbd>Esc</kbd> clear</span>
+                        <button class="v-btn" type="submit" id="rSave"><i class="fas fa-check"></i> Save receipt</button>
+                    </div>
+                </form>
+
+                <div class="v-panel r-day">
+                    <div class="r-day-head">
+                        <div class="r-tabs" role="tablist">
+                            <button type="button" class="r-tab active" data-list="day" role="tab">Entries on <span id="rDayLabel"></span></button>
+                            <button type="button" class="r-tab" data-list="recent" role="tab">Last 50 entered</button>
+                        </div>
+                        <div class="r-day-tot" id="rDayTotals"></div>
+                    </div>
+                    <div id="rDayList"></div>
+                </div>
+            </section>
+
+            <!-- Overview -->
+            <section class="v-view" id="view-overview" hidden>
+                <div class="r-filters">
+                    <div class="r-chips" id="rOvPeriod"></div>
+                    <span class="v-muted v-small" id="rOvRange"></span>
+                </div>
+                <div class="v-stats r-stats" id="rOvTiles"></div>
+                <h2 class="v-h2 r-h2">Balances today</h2>
+                <div class="r-bal" id="rOvBal"></div>
+                <div class="r-charts">
+                    <div class="v-panel v-pad r-chart-card r-chart-wide">
+                        <h2 class="v-h2">Month by month</h2>
+                        <div class="r-legend"><span><i class="r-key in"></i> Receipts</span><span><i class="r-key out"></i> Payments</span></div>
+                        <div class="r-chart" id="rChMonths"></div>
+                    </div>
+                    <div class="v-panel v-pad r-chart-card">
+                        <h2 class="v-h2">Receipts by service</h2>
+                        <div class="r-chart" id="rChService"></div>
+                    </div>
+                    <div class="v-panel v-pad r-chart-card">
+                        <h2 class="v-h2">Top parties by receipts</h2>
+                        <div class="r-chart" id="rChParty"></div>
+                    </div>
+                    <div class="v-panel v-pad r-chart-card">
+                        <h2 class="v-h2">By mode</h2>
+                        <div class="r-chart" id="rChMode"></div>
+                    </div>
+                    <div class="v-panel v-pad r-chart-card">
+                        <h2 class="v-h2">Payments by head</h2>
+                        <div class="r-chart" id="rChPay"></div>
+                    </div>
+                </div>
+                <div class="r-tip" id="rTip" hidden></div>
+            </section>
+
+            <!-- Reports -->
+            <section class="v-view" id="view-reports" hidden>
+                <div class="v-panel v-pad r-rep-controls">
+                    <div class="r-rep-row">
+                        <div class="r-field">
+                            <label class="v-label" for="rpType">Report</label>
+                            <select class="v-select" id="rpType">
+                                <option value="day">Day book (all entries)</option>
+                                <option value="party">Party-wise summary</option>
+                                <option value="statement">Party statement</option>
+                                <option value="service">Service-wise summary</option>
+                                <option value="account">Account &amp; mode summary</option>
+                                <option value="book">Cash / bank book (with balance)</option>
+                                <option value="month">Month-wise summary</option>
+                            </select>
+                        </div>
+                        <div class="r-field">
+                            <label class="v-label" for="rpPeriod">Period</label>
+                            <select class="v-select" id="rpPeriod"></select>
+                        </div>
+                        <div class="r-field r-rep-dates" id="rpDates">
+                            <label class="v-label">From – to</label>
+                            <div class="r-two"><input class="v-input" type="date" id="rpFrom"><input class="v-input" type="date" id="rpTo"></div>
+                        </div>
+                    </div>
+                    <div class="r-rep-row">
+                        <div class="r-field"><label class="v-label" for="rpKind">Type</label>
+                            <select class="v-select" id="rpKind"><option value="">Receipts and payments</option><option value="R">Receipts only</option><option value="P">Payments only</option></select></div>
+                        <div class="r-field"><label class="v-label" for="rpParty">Party</label>
+                            <div class="r-combo" data-kind="party" data-filter="1"><input class="v-input" id="rpParty" placeholder="All parties" role="combobox" aria-autocomplete="list" aria-expanded="false" spellcheck="false"></div></div>
+                        <div class="r-field"><label class="v-label" for="rpService">Service</label>
+                            <div class="r-combo" data-kind="service" data-filter="1"><input class="v-input" id="rpService" placeholder="All services" role="combobox" aria-autocomplete="list" aria-expanded="false" spellcheck="false"></div></div>
+                        <div class="r-field"><label class="v-label" for="rpMode">Mode</label><select class="v-select" id="rpMode"></select></div>
+                        <div class="r-field"><label class="v-label" for="rpAccount">Account</label><select class="v-select" id="rpAccount"></select></div>
+                        <div class="r-field r-grow"><label class="v-label" for="rpSearch">Search</label><input class="v-input" id="rpSearch" placeholder="Remark, reference, amount…"></div>
+                    </div>
+                    <div class="r-rep-actions">
+                        <label class="v-check r-deleted"><input type="checkbox" id="rpDeleted"> <span>Show deleted entries</span></label>
+                        <span class="r-grow"></span>
+                        <button class="v-btn v-btn--ghost v-btn--sm" id="rpReset" type="button"><i class="fas fa-rotate-left"></i> Clear filters</button>
+                        <button class="v-btn v-btn--ghost v-btn--sm" id="rpCsv" type="button"><i class="fas fa-file-excel"></i> Excel</button>
+                        <button class="v-btn v-btn--sm" id="rpPrint" type="button"><i class="fas fa-print"></i> Print / PDF</button>
+                    </div>
+                </div>
+                <div class="v-panel r-rep-out" id="rpOut"></div>
+            </section>
+
+            <!-- Lists -->
+            <section class="v-view" id="view-lists" hidden>
+                <div class="r-lists" id="rLists"></div>
+            </section>
+
+            <!-- Settings -->
+            <section class="v-view" id="view-settings" hidden>
+                <div class="v-panel v-pad">
+                    <h2 class="v-h2">Opening balances</h2>
+                    <p class="v-muted">The balance of each account on a date. Balances on the Overview and in the cash / bank book start from here. Leave blank to start from zero.</p>
+                    <div id="rOpenings"></div>
+                    <div class="v-row"><button class="v-btn" id="rSaveOpenings" type="button"><i class="fas fa-check"></i> Save opening balances</button></div>
+                </div>
+                <div class="v-panel v-pad r-mt">
+                    <h2 class="v-h2">Where the data is kept</h2>
+                    <p class="v-muted">Every entry is saved in a Google Sheet, “SA Receipts &amp; Payments”, in the Google account where this page’s script is installed. Nothing is ever removed from it: a deleted entry is only marked deleted, and can be restored from Reports (“Show deleted entries”). Sign-ins, edits, deletes, restores and renames are listed in the sheet’s Log tab.</p>
+                    <div class="v-row"><a class="v-btn v-btn--ghost" id="rSheetLink" target="_blank" rel="noopener"><i class="fas fa-table"></i> Open the Google Sheet</a></div>
+                </div>
+                <div class="v-panel v-pad r-mt">
+                    <h2 class="v-h2">Keyboard</h2>
+                    <ul class="r-keylist">
+                        <li><kbd>Alt R</kbd> receipt · <kbd>Alt P</kbd> payment</li>
+                        <li><kbd>Enter</kbd> next field; in Party or Service it picks the highlighted name, or adds what you typed</li>
+                        <li><kbd>↑</kbd> <kbd>↓</kbd> move through suggestions; in Mode and Account, <kbd>←</kbd> <kbd>→</kbd> or <kbd>1</kbd>–<kbd>9</kbd> choose</li>
+                        <li><kbd>Ctrl Enter</kbd> save from any field · <kbd>Esc</kbd> clear the form or close a list</li>
+                        <li>In Date: <kbd>T</kbd> today, <kbd>Y</kbd> yesterday · In Amount: sums work, e.g. 1500+250</li>
+                    </ul>
+                </div>
+            </section>
+        </main>
+    </div>
+
+    <!-- Dialog + messages -->
+    <div class="v-modal" id="vModal" hidden>
+        <div class="v-modal-card" role="dialog" aria-modal="true" aria-labelledby="vModalTitle">
+            <h2 id="vModalTitle"></h2>
+            <div id="vModalBody"></div>
+            <div class="v-modal-actions" id="vModalActions"></div>
+        </div>
+    </div>
+    <div class="v-toast" id="vToast" role="status" aria-live="polite"></div>
+    <ul class="r-suggest" id="rSuggest" role="listbox" hidden></ul>
+
+    <!-- Printed report -->
+    <div class="r-print" id="rPrint"></div>
+
+    <script src="assets/rnp.js"></script>
+</body>
+</html>
