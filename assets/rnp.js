@@ -27,7 +27,7 @@
         rep: { sort: null }
     };
     var queue = [];                    // [{ op, id, entry }]
-    var flushing = false, retryAt = 0, retryWait = 0, lastError = '';
+    var flushing = false, retryAt = 0, retryWait = 0, lastError = '', flushStart = 0, slowTimer = 0;
 
     /* ---------------------------------------------------------------
        Small helpers
@@ -73,10 +73,29 @@
     function api(action, params) {
         var body = Object.assign({ action: action, token: S.token }, params || {});
         var call = window.RNP_MOCK ? Promise.resolve().then(function () { return window.RNP_MOCK(body); }) :
-            !configured() ? Promise.reject(new Error('This page is not connected yet. Paste the master web app link into rnp.html (RNP_CONFIG.api).')) :
-                fetch(CFG.api, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify(body), redirect: 'follow' })
-                    .then(function (r) { if (!r.ok) throw new Error('Google answered with an error (' + r.status + '). Please try again.'); return r.json(); },
-                        function () { var e = new Error('Could not reach Google. Check the internet connection.'); e.network = true; throw e; });
+            !configured() ? Promise.reject(new Error('This page is not connected yet. Paste the web app link of the Receipts & Payments script into rnp.html (RNP_CONFIG.api).')) :
+                timed(action);
+        function timed(action) {
+            // A request that stalls is given up after a short wait and tried again, instead of the browser
+            // waiting for minutes. Trying a save again is safe: an entry already saved is not saved twice.
+            var limit = window.RNP_TIMEOUT || (action === 'login' ? 40000 : 25000);
+            var ctl = window.AbortController ? new AbortController() : null, timer = 0, late = false;
+            var req = fetch(CFG.api, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify(body), redirect: 'follow', signal: ctl ? ctl.signal : undefined })
+                .then(function (r) { clearTimeout(timer); if (!r.ok) throw new Error('Google answered with an error (' + r.status + '). Please try again.'); return r.json(); },
+                    function () {
+                        clearTimeout(timer);
+                        var e = new Error(late ? 'Google took too long to answer.' : 'Could not reach Google. Check the internet connection.');
+                        e.network = true; e.slow = late; throw e;
+                    });
+            var stop = new Promise(function (resolve, reject) {
+                timer = setTimeout(function () {
+                    late = true;
+                    if (ctl) ctl.abort();
+                    var e = new Error('Google took too long to answer.'); e.network = true; e.slow = true; reject(e);
+                }, limit);
+            });
+            return Promise.race([req, stop]);
+        }
         return call.then(function (res) {
             if (res && res.ok && res.renew && S.token) keepSession(res.renew, S.user, S.stay);   // the pass is renewed while the page is in use
             if (res && res.ok) return res;
@@ -208,6 +227,15 @@
         });
         return best;
     }
+    /* names added on this computer that are not in the sheet yet stay in the lists until they are */
+    function keepLocal(lists) {
+        Object.keys(S.lists).forEach(function (k) {
+            (S.lists[k] || []).forEach(function (x) {
+                if (x.local && lists[k] && !lists[k].some(function (y) { return lower(y.n) === lower(x.n); })) lists[k].push(x);
+            });
+        });
+        return lists;
+    }
     function ensureListed(kind, name, local) {
         if (!name || (kind === 'account' && name === CASH)) return;
         if (!S.lists[kind].some(function (x) { return lower(x.n) === lower(name); })) S.lists[kind].push({ n: name, h: 0, local: local ? 1 : 0 });
@@ -230,7 +258,7 @@
             queue.forEach(function (q) { busy[q.id] = 1; });
             var changed = false;
             r.entries.forEach(function (a) { var e = unpack(a); if (!busy[e.id]) { S.entries[e.id] = e; changed = true; } });
-            S.lists = r.lists; S.settings = r.settings || S.settings; S.since = r.now;
+            S.lists = keepLocal(r.lists); S.settings = r.settings || S.settings; S.since = r.now;
             if (changed) { computeUsage(); renderCurrent(true); }
         }).catch(function () {});
     }
@@ -261,7 +289,8 @@
     function flush() {
         if (flushing || !queue.length || !S.token) return;
         if (Date.now() < retryAt) { setTimeout(flush, retryAt - Date.now() + 50); return; }
-        flushing = true;
+        flushing = true; flushStart = Date.now();
+        clearTimeout(slowTimer); slowTimer = setTimeout(renderSync, 8100);
         var batch = queue.slice(0, 100);
         batch.forEach(function (q) { q.sending = true; });
         renderSync();
@@ -277,14 +306,14 @@
                 if (bad[q.id] && e) { e.error = bad[q.id]; toast('Could not save one entry: ' + bad[q.id] + '. Open it to fix it.', true); }
                 else if (e) delete e.error;
             });
-            if (r.lists) S.lists = r.lists;
+            if (r.lists) S.lists = keepLocal(r.lists);
             retryWait = 0; lastError = '';
             store(QKEY, queue.map(function (x) { return { op: x.op, id: x.id, entry: x.entry, at: x.at }; }));
         }, function (err) {
             batch.forEach(function (q) { q.sending = false; });
             lastError = err.message;
             if (err.code === 'AUTH') return;
-            retryWait = Math.min(60000, retryWait ? retryWait * 2 : 4000);
+            retryWait = err.slow ? 1000 : Math.min(15000, retryWait ? retryWait * 2 : 3000);   // 3 s, 6 s, 12 s, then every 15 s
             retryAt = Date.now() + retryWait;
         }).then(function () {
             flushing = false;
@@ -299,13 +328,15 @@
         if (!queue.length) { box.className = 'r-sync ok'; box.innerHTML = '<i class="fas fa-check"></i> All saved'; return; }
         if (lastError && !flushing) {
             box.className = 'r-sync warn';
-            box.innerHTML = '<i class="fas fa-triangle-exclamation"></i> ' + queue.length + ' not saved yet · trying again <button type="button" class="v-link" id="rSyncNow">Try now</button>';
+            box.innerHTML = '<i class="fas fa-triangle-exclamation"></i> ' + queue.length + ' not saved yet · ' + esc(/too long/.test(lastError) ? 'Google was slow' : /reach Google/.test(lastError) ? 'no internet' : 'trying again') + ' <button type="button" class="v-link" id="rSyncNow">Try now</button>';
             box.title = lastError;
             $('rSyncNow').onclick = function () { retryAt = 0; flush(); };
             return;
         }
         box.className = 'r-sync busy';
-        box.innerHTML = '<i class="fas fa-circle-notch fa-spin"></i> Saving ' + queue.length + '…';
+        var slow = flushing && flushStart && Date.now() - flushStart > 8000;
+        box.innerHTML = '<i class="fas fa-circle-notch fa-spin"></i> Saving ' + queue.length + '…' + (slow ? ' Google is slow, still trying' : '');
+        box.title = '';
     }
     window.addEventListener('beforeunload', function (e) { if (queue.length) { e.preventDefault(); e.returnValue = ''; } });
     window.addEventListener('online', function () { retryAt = 0; flush(); });
@@ -427,14 +458,17 @@
         $('rServiceLabel').textContent = t === 'P' ? 'Service / head (optional)' : 'Service';
         $('rSave').innerHTML = '<i class="fas fa-check"></i> ' + (S.form.editing ? 'Save changes' : 'Save ' + (t === 'P' ? 'payment' : 'receipt'));
     }
-    function seg(boxId, names, current, onPick) {
+    function seg(boxId, names, current, onPick, addKind) {
         var box = $(boxId);
         box.innerHTML = names.map(function (n, i) {
             var on = lower(n) === lower(current);
             return '<button type="button" class="r-seg-btn' + (on ? ' on' : '') + '" role="radio" aria-checked="' + on + '" data-v="' + esc(n) + '" tabindex="' + (on || (!current && i === 0) ? 0 : -1) + '">' +
                 (names.length < 10 ? '<span class="r-num">' + (i + 1) + '</span>' : '') + esc(n) + '</button>';
-        }).join('');
-        box.onclick = function (e) { var b = e.target.closest('.r-seg-btn'); if (b) { onPick(b.dataset.v, true); b.focus(); } };
+        }).join('') + (addKind ? '<button type="button" class="r-seg-add" title="' + (addKind === 'mode' ? 'Add a new mode' : 'Add a new bank account') + '"><i class="fas fa-plus"></i> ' + (addKind === 'mode' ? 'Add mode' : 'Add bank') + '</button>' : '');
+        box.onclick = function (e) {
+            if (e.target.closest('.r-seg-add')) { addInline(box, addKind, onPick); return; }
+            var b = e.target.closest('.r-seg-btn'); if (b) { onPick(b.dataset.v, true); b.focus(); }
+        };
         box.onkeydown = function (e) {
             var btns = Array.prototype.slice.call(box.querySelectorAll('.r-seg-btn'));
             var i = btns.indexOf(document.activeElement);
@@ -445,15 +479,54 @@
             else if (e.key === ' ') { if (i >= 0) go(i); }
         };
     }
+    /* "+ Add mode" / "+ Add bank": type the name right there, Enter adds it and selects it */
+    function addInline(box, kind, onPick) {
+        var btn = box.querySelector('.r-seg-add');
+        var wrap = el('<span class="r-seg-new"><input class="v-input" maxlength="60" spellcheck="false" aria-label="' + (kind === 'mode' ? 'New mode' : 'New bank account') + '" placeholder="' +
+            (kind === 'mode' ? 'e.g. NEFT, Card' : 'e.g. HDFC CA') + '"><button type="button" class="v-btn v-btn--sm">Add</button><button type="button" class="r-ico" title="Cancel"><i class="fas fa-xmark"></i></button></span>');
+        btn.replaceWith(wrap);
+        var input = wrap.querySelector('input');
+        var done = false;
+        var cancel = function () { if (done) return; done = true; paintModeAccount(); };
+        var go = function () {
+            var name = input.value.replace(/\s+/g, ' ').trim();
+            if (!name) { cancel(); return; }
+            if (kind === 'account' && lower(name) === 'cash') { toast('Cash is already there: choose the mode Cash for cash in hand.', true); input.select(); return; }
+            done = true;
+            var have = S.lists[kind].filter(function (x) { return lower(x.n) === lower(name); })[0];
+            if (have && have.h) {                                            // it was hidden: show it again
+                have.h = 0;
+                api('rnpList', { kind: kind, op: 'show', name: have.n }).then(function (r) { S.lists = keepLocal(r.lists); }).catch(function () {});
+                toast('“' + have.n + '” was hidden; it is back in the list.');
+            } else if (!have) {
+                ensureListed(kind, name, true);
+                api('rnpList', { kind: kind, op: 'add', name: name }).then(function (r) { S.lists = keepLocal(r.lists); if (S.view === 'lists') renderLists(); })
+                    .catch(function () { /* saved with the first entry that uses it */ });
+                toast('Added ' + (kind === 'mode' ? 'mode' : 'bank account') + ' “' + name + '”.');
+            }
+            onPick(have ? have.n : name, true);
+            var b = box.querySelector('.r-seg-btn[data-v="' + (have ? have.n : name).replace(/"/g, '\\"') + '"]');
+            if (b) b.focus();
+        };
+        input.addEventListener('keydown', function (e) {
+            if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); go(); }
+            else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); cancel(); var f = box.querySelector('.r-seg-btn.on') || box.querySelector('.r-seg-add'); if (f) f.focus(); }
+            else e.stopPropagation();                                     // typing here must not pick a mode by number
+        });
+        wrap.querySelector('.v-btn').onclick = function (e) { e.stopPropagation(); go(); };
+        wrap.querySelector('.r-ico').onclick = function (e) { e.stopPropagation(); cancel(); };
+        input.addEventListener('blur', function () { setTimeout(function () { if (!done && !wrap.contains(document.activeElement)) { if (input.value.trim()) go(); else cancel(); } }, 150); });
+        input.focus();
+    }
     function paintModeAccount() {
         var modes = visible('mode');
-        seg('rMode', modes, S.form.mode, function (v, byUser) { S.form.mode = v; if (byUser) S.form.touched.mode = 1; if (isCash(v)) S.form.account = CASH; else if (S.form.account === CASH) S.form.account = lastPrefs().account || ''; paintModeAccount(); });
+        seg('rMode', modes, S.form.mode, function (v, byUser) { S.form.mode = v; if (byUser) S.form.touched.mode = 1; if (isCash(v)) S.form.account = CASH; else if (S.form.account === CASH) S.form.account = lastPrefs().account || ''; paintModeAccount(); }, 'mode');
         var cash = isCash(S.form.mode);
         $('rAccountWrap').classList.toggle('is-cash', cash);
         if (cash) {
             $('rAccount').innerHTML = '<span class="r-cash-note"><i class="fas fa-wallet"></i> Cash in hand</span>';
             $('rAccount').onkeydown = null; $('rAccount').onclick = null;
-        } else seg('rAccount', visible('account'), S.form.account, function (v, byUser) { S.form.account = v; if (byUser) S.form.touched.account = 1; paintModeAccount(); });
+        } else seg('rAccount', visible('account'), S.form.account, function (v, byUser) { S.form.account = v; if (byUser) S.form.touched.account = 1; paintModeAccount(); }, 'account');
         var m = lower(S.form.mode);
         $('rRefWrap').hidden = !S.form.mode || cash;
         $('rRefLabel').textContent = /cheque|chq/.test(m) ? 'Cheque no. (optional)' : /upi/.test(m) ? 'UPI ref / UTR (optional)' : 'Reference no. (optional)';
@@ -553,7 +626,7 @@
         if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); save(); return; }
         if (e.key === 'Enter' && !e.shiftKey && !e.altKey) {
             var t = e.target;
-            if (t.id === 'rSave' || t.classList.contains('r-type-btn') || t.classList.contains('r-chip') || t.classList.contains('v-link')) return;
+            if (t.id === 'rSave' || t.classList.contains('r-type-btn') || t.classList.contains('r-chip') || t.classList.contains('v-link') || t.classList.contains('r-seg-add') || t.closest('.r-seg-new')) return;
             e.preventDefault();
             advance(t);
         }

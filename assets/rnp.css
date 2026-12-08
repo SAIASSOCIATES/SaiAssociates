@@ -577,3 +577,13 @@ a.v-bk-chip { text-decoration: none; }
 
 /* sign-in: stay signed in */
 .r-stay { margin-top: 1rem; }
+
+/* add a mode or bank right in the form */
+.r-seg-add {
+    display: inline-flex; align-items: center; gap: .4rem; padding: .5rem .9rem; border-radius: 10px;
+    border: 1px dashed #b9cfcf; background: transparent; color: var(--teal); font-size: .84rem;
+}
+.r-seg-add:hover, .r-seg-add:focus-visible { border-color: var(--teal); background: var(--teal-soft); }
+.r-seg-add i { font-size: .72rem; }
+.r-seg-new { display: inline-flex; align-items: center; gap: .35rem; }
+.r-seg-new .v-input { width: 170px; padding: .45rem .7rem; font-size: .88rem; }
