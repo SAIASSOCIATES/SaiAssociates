@@ -301,6 +301,9 @@ a.v-name { color: inherit; text-decoration: none; }
     --out-ink: #8a5a12;     /* payments (text) */
     --in-soft: #e6f5f6;
     --out-soft: #fbf3e4;
+    --due: #5d5fb8;         /* dues (marks) */
+    --due-ink: #45478f;     /* dues (text) */
+    --due-soft: #efeffa;
 }
 kbd {
     display: inline-block; padding: .05rem .4rem; border: 1px solid #d6e3e3; border-bottom-width: 2px; border-radius: 6px;
@@ -587,3 +590,39 @@ a.v-bk-chip { text-decoration: none; }
 .r-seg-add i { font-size: .72rem; }
 .r-seg-new { display: inline-flex; align-items: center; gap: .35rem; }
 .r-seg-new .v-input { width: 170px; padding: .45rem .7rem; font-size: .88rem; }
+
+/* ---------- Dues ---------- */
+.r-type-btn.due.on { background: var(--due); color: #fff; box-shadow: 0 4px 12px rgba(93, 95, 184, .3); }
+.r-form.is-due { border-top-color: var(--due); }
+.r-form.is-due #rSave { background: var(--due); border-color: var(--due); }
+.r-form.is-due #rSave:hover { background: #4b4da3; border-color: #4b4da3; box-shadow: 0 6px 16px rgba(93, 95, 184, .25); }
+.r-off-note { display: none; margin-left: .4rem; text-transform: none; letter-spacing: 0; font-size: .74rem; color: var(--faint); }
+.is-off .r-off-note { display: inline; }
+.is-off .r-seg { opacity: .38; filter: grayscale(1); pointer-events: none; }
+.r-against { display: flex; flex-wrap: wrap; align-items: center; gap: .2rem .8rem; margin-top: .45rem; padding: .45rem .7rem; border-radius: 10px; background: var(--due-soft); color: var(--due-ink); font-size: .82rem; }
+.r-against .v-check { margin: 0; color: var(--due-ink); font-size: .82rem; }
+.r-against .v-check input { accent-color: var(--due); }
+.r-against .v-link { padding: 0; font-size: .8rem; color: var(--due-ink); text-decoration: underline; }
+.r-due-note { color: var(--due-ink); }
+.r-due-ink { color: var(--due-ink); }
+.r-dir.due { background: var(--due-soft); color: var(--due-ink); }
+.v-list .r-amt.due { color: var(--due-ink); }
+.r-tag { display: inline-block; margin-left: .3rem; padding: 0 .45rem; border-radius: 999px; font-size: .7rem; line-height: 1.6; vertical-align: 1px; }
+.r-tag.due { background: var(--due-soft); color: var(--due-ink); }
+.r-day-tot .due::before { content: ''; display: inline-block; width: 9px; height: 9px; border-radius: 3px; margin-right: .4rem; background: var(--due); }
+.r-stat.due { border-top-color: var(--due); cursor: pointer; }
+.r-stat.due:hover { box-shadow: 0 0 0 2px var(--due-soft), var(--shadow); }
+.r-side-due { padding-top: .45rem; border-top: 1px solid rgba(255, 255, 255, .12); }
+.r-collect-card { margin-bottom: 1.6rem; }
+.r-collect-head { display: flex; justify-content: space-between; align-items: baseline; gap: 1rem; margin-bottom: .7rem; }
+.r-collect-head .v-h2 { margin: 0; }
+.r-collect-head .v-link { padding: 0; font-size: .82rem; }
+.r-bar.due { background: var(--due); }
+.r-collect li { cursor: pointer; padding: .15rem .2rem; }
+.r-collect .r-bar-name { display: flex; flex-direction: column; line-height: 1.3; }
+.r-collect-sub { font-size: .72rem; color: var(--faint); overflow: hidden; text-overflow: ellipsis; }
+.r-collect .r-bar-val { color: var(--due-ink); }
+.r-collect-more { margin-top: .6rem; padding: 0; font-size: .82rem; }
+.r-report tr.due td { color: var(--due-ink); }
+.r-report tr.advance td { color: var(--muted); }
+.r-is-dues tbody tr { cursor: pointer; }

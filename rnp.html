@@ -67,6 +67,7 @@
                 <div class="v-cap-top"><span>Today</span><span id="rSideCount"></span></div>
                 <div class="r-side-row"><span>Received</span><span id="rSideIn">₹0</span></div>
                 <div class="r-side-row"><span>Paid</span><span id="rSideOut">₹0</span></div>
+                <div class="r-side-row r-side-due"><span>To collect (all)</span><span id="rSideDue">₹0</span></div>
             </div>
             <div class="v-user">
                 <span class="v-user-ico"><i class="fas fa-user"></i></span>
@@ -87,9 +88,10 @@
             <section class="v-view" id="view-entry" hidden>
                 <form class="v-panel r-form" id="rForm" autocomplete="off" novalidate>
                     <div class="r-form-head">
-                        <div class="r-type" role="radiogroup" aria-label="Receipt or payment">
+                        <div class="r-type" role="radiogroup" aria-label="Receipt, payment or due">
                             <button type="button" class="r-type-btn in" data-type="R" role="radio"><i class="fas fa-arrow-down"></i> Receipt <kbd>Alt R</kbd></button>
                             <button type="button" class="r-type-btn out" data-type="P" role="radio"><i class="fas fa-arrow-up"></i> Payment <kbd>Alt P</kbd></button>
+                            <button type="button" class="r-type-btn due" data-type="D" role="radio" title="Money a party owes you, to collect later"><i class="fas fa-hourglass-half"></i> Due <kbd>Alt U</kbd></button>
                         </div>
                         <div class="r-editing" id="rEditing" hidden><i class="fas fa-pen"></i> <span id="rEditingText"></span> <button type="button" class="v-link" id="rCancelEdit">Cancel</button></div>
                     </div>
@@ -103,18 +105,22 @@
                             <label class="v-label" for="rParty">Party</label>
                             <div class="r-combo" data-kind="party"><input class="v-input" id="rParty" placeholder="Type to search or add" role="combobox" aria-autocomplete="list" aria-expanded="false" spellcheck="false"></div>
                             <div class="r-hint" id="rPartyHint"></div>
+                            <div class="r-against" id="rAgainstWrap" hidden>
+                                <label class="v-check"><input type="checkbox" id="rAgainst"> <span id="rAgainstText">Against due</span></label>
+                                <button type="button" class="v-link" id="rAgainstFill">Fill</button>
+                            </div>
                         </div>
                         <div class="r-field r-amount">
                             <label class="v-label" for="rAmount">Amount (₹)</label>
                             <input class="v-input" id="rAmount" inputmode="decimal" placeholder="0">
                             <div class="r-hint" id="rAmountHint"></div>
                         </div>
-                        <div class="r-field r-wide">
-                            <label class="v-label">Mode</label>
+                        <div class="r-field r-wide" id="rModeWrap">
+                            <label class="v-label">Mode <span class="r-off-note">not needed for a due</span></label>
                             <div class="r-seg" id="rMode" role="radiogroup" aria-label="Mode"></div>
                         </div>
                         <div class="r-field r-wide" id="rAccountWrap">
-                            <label class="v-label">Account</label>
+                            <label class="v-label">Account <span class="r-off-note">not needed for a due</span></label>
                             <div class="r-seg" id="rAccount" role="radiogroup" aria-label="Account"></div>
                         </div>
                         <div class="r-field r-service">
@@ -155,6 +161,10 @@
                     <span class="v-muted v-small" id="rOvRange"></span>
                 </div>
                 <div class="v-stats r-stats" id="rOvTiles"></div>
+                <div class="v-panel v-pad r-chart-card r-collect-card">
+                    <div class="r-collect-head"><h2 class="v-h2">To collect</h2><button type="button" class="v-link" data-go="dues">Dues report</button></div>
+                    <div class="r-chart" id="rChDue"></div>
+                </div>
                 <h2 class="v-h2 r-h2">Balances today</h2>
                 <div class="r-bal" id="rOvBal"></div>
                 <div class="r-charts">
@@ -191,6 +201,7 @@
                             <label class="v-label" for="rpType">Report</label>
                             <select class="v-select" id="rpType">
                                 <option value="day">Day book (all entries)</option>
+                                <option value="dues">Dues to collect</option>
                                 <option value="party">Party-wise summary</option>
                                 <option value="statement">Party statement</option>
                                 <option value="service">Service-wise summary</option>
@@ -210,7 +221,7 @@
                     </div>
                     <div class="r-rep-row">
                         <div class="r-field"><label class="v-label" for="rpKind">Type</label>
-                            <select class="v-select" id="rpKind"><option value="">Receipts and payments</option><option value="R">Receipts only</option><option value="P">Payments only</option></select></div>
+                            <select class="v-select" id="rpKind"><option value="">All entries</option><option value="R">Receipts only</option><option value="P">Payments only</option><option value="D">Dues only</option><option value="A">Receipts against due</option></select></div>
                         <div class="r-field"><label class="v-label" for="rpParty">Party</label>
                             <div class="r-combo" data-kind="party" data-filter="1"><input class="v-input" id="rpParty" placeholder="All parties" role="combobox" aria-autocomplete="list" aria-expanded="false" spellcheck="false"></div></div>
                         <div class="r-field"><label class="v-label" for="rpService">Service</label>
@@ -251,7 +262,7 @@
                 <div class="v-panel v-pad r-mt">
                     <h2 class="v-h2">Keyboard</h2>
                     <ul class="r-keylist">
-                        <li><kbd>Alt R</kbd> receipt · <kbd>Alt P</kbd> payment</li>
+                        <li><kbd>Alt R</kbd> receipt · <kbd>Alt P</kbd> payment · <kbd>Alt U</kbd> due</li>
                         <li><kbd>Enter</kbd> next field; in Party or Service it picks the highlighted name, or adds what you typed</li>
                         <li><kbd>↑</kbd> <kbd>↓</kbd> move through suggestions; in Mode and Account, <kbd>←</kbd> <kbd>→</kbd> or <kbd>1</kbd>–<kbd>9</kbd> choose</li>
                         <li><kbd>Ctrl Enter</kbd> save from any field · <kbd>Esc</kbd> clear the form or close a list</li>

@@ -11,7 +11,7 @@
     var KEY = 'saRnp.session';                    // this page's own sign-in (not shared with SA Vault)
     var QKEY = 'saRnp.queue';                     // changes not yet saved (kept if the page closes or the internet drops)
     var PKEY = 'saRnp.last';                      // last mode / account used, for the next entry
-    var COLS = ['id', 'type', 'date', 'party', 'amount', 'mode', 'account', 'service', 'remark', 'ref', 'addedBy', 'addedAt', 'updatedBy', 'updatedAt', 'deleted'];
+    var COLS = ['id', 'type', 'date', 'party', 'amount', 'mode', 'account', 'service', 'remark', 'ref', 'addedBy', 'addedAt', 'updatedBy', 'updatedAt', 'deleted', 'against'];
     var CASH = 'Cash';
 
     var S = {
@@ -20,7 +20,7 @@
         lists: { party: [], service: [], mode: [], account: [] },
         settings: { openings: {} },
         since: '', sheetUrl: '',
-        usage: { party: {}, service: {} },
+        usage: { party: {}, service: {} }, dues: {},
         form: { type: 'R', mode: '', account: '', editing: null, touched: {} },
         dayTab: 'day',
         ovPeriod: 'month',
@@ -218,7 +218,36 @@
             if (!last.party[pk] || (e.date + e.addedAt) > (last.party[pk].date + last.party[pk].addedAt)) last.party[pk] = e;
         });
         S.usage = u; S.lastByParty = last.party;
+        S.dues = duesAsOn('');
     }
+    function tw(t) { return t === 'P' ? 'payment' : t === 'D' ? 'due' : 'receipt'; }
+    function noDues(list) { return list.filter(function (e) { return e.type !== 'D'; }); }
+    function isAgainst(e) { return e.type === 'R' && e.against === 'due'; }
+    /* Dues: for each party, what was marked due and what was received against it.
+       Receipts settle the oldest dues first, so we know since when money is pending and for what. */
+    function duesAsOn(upto, skipId) {
+        var m = {};
+        live().forEach(function (e) {
+            if ((upto && e.date > upto) || e.id === skipId || !(e.type === 'D' || isAgainst(e))) return;
+            var k = lower(e.party);
+            var x = m[k] = m[k] || { name: e.party, due: 0, got: 0, dues: [], n: 0 };
+            if (e.type === 'D') { x.due += e.amount; x.dues.push(e); } else x.got += e.amount;
+            x.n++;
+        });
+        Object.keys(m).forEach(function (k) {
+            var x = m[k], left = x.got, open = [];
+            x.dues.sort(function (a, b) { return a.date.localeCompare(b.date) || String(a.addedAt).localeCompare(String(b.addedAt)); });
+            x.dues.forEach(function (d) { var take = Math.min(left, d.amount); left -= take; if (d.amount - take > 0.004) open.push({ e: d, left: Math.round((d.amount - take) * 100) / 100 }); });
+            x.out = Math.round((x.due - x.got) * 100) / 100;
+            x.open = open;
+            x.since = open.length ? open[0].e.date : '';
+            x.services = open.map(function (o) { return o.e.service; }).filter(function (v, i, a) { return v && a.indexOf(v) === i; });
+        });
+        return m;
+    }
+    function dueOf(party, skipId) { return (skipId ? duesAsOn('', skipId) : S.dues || {})[lower(party)] || null; }
+    function daysSince(d) { return Math.max(0, Math.round((new Date(today() + 'T00:00:00') - new Date(d + 'T00:00:00')) / 864e5)); }
+    function toCollect() { var t = 0, n = 0; Object.keys(S.dues || {}).forEach(function (k) { if (S.dues[k].out > 0.004) { t += S.dues[k].out; n++; } }); return { total: Math.round(t * 100) / 100, n: n }; }
     function lastFor(party, type) {
         var best = null, pk = lower(party);
         live().forEach(function (e) {
@@ -455,8 +484,11 @@
         S.form.type = t;
         document.querySelectorAll('.r-type-btn').forEach(function (b) { var on = b.dataset.type === t; b.classList.toggle('on', on); b.setAttribute('aria-checked', on ? 'true' : 'false'); });
         $('rForm').classList.toggle('is-pay', t === 'P');
+        $('rForm').classList.toggle('is-due', t === 'D');
         $('rServiceLabel').textContent = t === 'P' ? 'Service / head (optional)' : 'Service';
-        $('rSave').innerHTML = '<i class="fas fa-check"></i> ' + (S.form.editing ? 'Save changes' : 'Save ' + (t === 'P' ? 'payment' : 'receipt'));
+        $('rSave').innerHTML = '<i class="fas fa-check"></i> ' + (S.form.editing ? 'Save changes' : 'Save ' + tw(t));
+        if ($('rMode').innerHTML) paintModeAccount();
+        updateAgainst();
     }
     function seg(boxId, names, current, onPick, addKind) {
         var box = $(boxId);
@@ -519,6 +551,10 @@
         input.focus();
     }
     function paintModeAccount() {
+        var off = S.form.type === 'D';
+        $('rModeWrap').classList.toggle('is-off', off);
+        $('rAccountWrap').classList.toggle('is-off', off);
+        $('rModeWrap').setAttribute('aria-disabled', off ? 'true' : 'false');
         var modes = visible('mode');
         seg('rMode', modes, S.form.mode, function (v, byUser) { S.form.mode = v; if (byUser) S.form.touched.mode = 1; if (isCash(v)) S.form.account = CASH; else if (S.form.account === CASH) S.form.account = lastPrefs().account || ''; paintModeAccount(); }, 'mode');
         var cash = isCash(S.form.mode);
@@ -527,8 +563,9 @@
             $('rAccount').innerHTML = '<span class="r-cash-note"><i class="fas fa-wallet"></i> Cash in hand</span>';
             $('rAccount').onkeydown = null; $('rAccount').onclick = null;
         } else seg('rAccount', visible('account'), S.form.account, function (v, byUser) { S.form.account = v; if (byUser) S.form.touched.account = 1; paintModeAccount(); }, 'account');
+        if (off) document.querySelectorAll('#rMode button, #rAccount button').forEach(function (b) { b.disabled = true; b.tabIndex = -1; });
         var m = lower(S.form.mode);
-        $('rRefWrap').hidden = !S.form.mode || cash;
+        $('rRefWrap').hidden = !S.form.mode || cash || off;
         $('rRefLabel').textContent = /cheque|chq/.test(m) ? 'Cheque no. (optional)' : /upi/.test(m) ? 'UPI ref / UTR (optional)' : 'Reference no. (optional)';
     }
     function lastPrefs() { return load(PKEY) || {}; }
@@ -543,28 +580,62 @@
         else if (!S.form.account || S.form.account === CASH) S.form.account = p.account && p.account !== CASH ? p.account : '';
         ['rParty', 'rAmount', 'rService', 'rRef', 'rRemark'].forEach(function (id) { $(id).value = ''; $(id).classList.remove('bad'); });
         $('rPartyHint').innerHTML = ''; $('rAmountHint').textContent = '';
+        S.form.against = null;
         setType(S.form.type);
         paintModeAccount();
         renderDay();
     }
+    /* "Against due" on a receipt from a party that has money to collect (ticked by itself) */
+    function updateAgainst() {
+        var wrap = $('rAgainstWrap');
+        if (!wrap) return;
+        var party = canonical('party', $('rParty').value);
+        var editing = S.form.editing && S.entries[S.form.editing];
+        var x = party && S.form.type === 'R' ? dueOf(party, editing ? editing.id : '') : null;
+        var out = x ? x.out : 0;
+        if (!x || (out <= 0.004 && !(editing && isAgainst(editing)))) { wrap.hidden = true; return; }
+        wrap.hidden = false;
+        if (S.form.against === null || S.form.against === undefined) S.form.against = editing ? isAgainst(editing) : true;
+        $('rAgainst').checked = !!S.form.against;
+        $('rAgainstText').innerHTML = 'Against due · ' + (out > 0.004 ? money(out) + ' to collect' + (x.since ? ' since ' + esc(niceShort(x.since)) : '') + (x.services.length ? ' (' + esc(x.services.join(', ')) + ')' : '') : 'nothing left to collect');
+        var fill = $('rAgainstFill');
+        fill.hidden = !(out > 0.004);
+        fill.textContent = 'Fill ' + money(out);
+        fill.onclick = function () { $('rAmount').value = money(out, true); $('rAmountHint').textContent = ''; S.form.against = true; $('rAgainst').checked = true; $('rAmount').focus(); };
+    }
+    $('rAgainst').addEventListener('change', function () { S.form.against = this.checked; });
     function fillFromParty(name, isNew) {
         var hint = $('rPartyHint');
         var item = S.lists.party.filter(function (x) { return lower(x.n) === lower(name); })[0];
         if (item && item.local && !lastFor(name)) isNew = true;
+        S.form.against = null;
+        updateAgainst();
         if (isNew) { hint.innerHTML = '<span class="r-new"><i class="fas fa-plus"></i> New party: it is added to the list when you save.</span>'; return; }
         var last = lastFor(name, S.form.type) || lastFor(name);
         if (!last) { hint.innerHTML = ''; return; }
         var filled = [];
-        if (!$('rService').value && last.service && (last.type === S.form.type)) { $('rService').value = last.service; filled.push(last.service); }
+        var sameKind = last.type === S.form.type || (S.form.type === 'D' && last.type === 'R') || (S.form.type === 'R' && last.type === 'D');
+        if (!$('rService').value && last.service && sameKind) { $('rService').value = last.service; filled.push(last.service); }
+        if (S.form.type === 'D') {
+            var xd = dueOf(name);
+            hint.innerHTML = (xd && xd.out > 0.004 ? '<span class="r-due-note">Already ' + money(xd.out) + ' to collect from this party.</span> ' : '') +
+                'Last ' + tw(last.type) + ': ' + money(last.amount) + ' on ' + niceShort(last.date) + (last.service ? ' · ' + esc(last.service) : '') +
+                (filled.length ? ' <span class="r-filled">· filled in: ' + esc(filled.join(', ')) + '</span>' : '');
+            return;
+        }
+        var lastMoney = last.type === 'D' ? lastFor(name, S.form.type === 'P' ? 'P' : 'R') : last;
+        if (lastMoney && !S.form.touched.mode && lastMoney.mode && visible('mode').some(function (n) { return lower(n) === lower(lastMoney.mode); })) last = lastMoney;
         if (!S.form.touched.mode && last.mode && visible('mode').some(function (n) { return lower(n) === lower(last.mode); })) {
             S.form.mode = last.mode; S.form.account = last.account || (isCash(last.mode) ? CASH : S.form.account); filled.push(last.mode + (isCash(last.mode) ? '' : ' · ' + last.account));
             paintModeAccount();
         }
-        hint.innerHTML = 'Last ' + (last.type === 'P' ? 'payment' : 'receipt') + ': ' + money(last.amount) + ' on ' + niceShort(last.date) + (last.service ? ' · ' + esc(last.service) : '') +
+        hint.innerHTML = 'Last ' + tw(last.type) + ': ' + money(last.amount) + ' on ' + niceShort(last.date) + (last.service ? ' · ' + esc(last.service) : '') +
             (filled.length ? ' <span class="r-filled">· filled in: ' + esc(filled.join(', ')) + '</span>' : '');
     }
     function partyTyped() {
         var v = $('rParty').value.trim(), hint = $('rPartyHint');
+        S.form.against = null;
+        updateAgainst();
         if (!v) { hint.innerHTML = ''; return; }
         var exists = S.lists.party.some(function (x) { return lower(x.n) === lower(v); });
         if (exists) return;
@@ -614,7 +685,7 @@
         var i = ORDER.indexOf(id);
         for (var j = i + 1; j < ORDER.length; j++) {
             var t = $(ORDER[j]);
-            if (!t || t.closest('[hidden]') || (ORDER[j] === 'rAccount' && isCash(S.form.mode))) continue;
+            if (!t || t.closest('[hidden]') || t.closest('.is-off') || (ORDER[j] === 'rAccount' && isCash(S.form.mode))) continue;
             if (t.classList.contains('r-seg')) { var b = t.querySelector('.r-seg-btn.on') || t.querySelector('.r-seg-btn'); if (b) { b.focus(); return; } continue; }
             t.focus(); if (t.select) t.select();
             return;
@@ -634,10 +705,11 @@
     });
     document.addEventListener('keydown', function (e) {
         if (!S.loaded || $('vApp').hidden || !$('vModal').hidden) return;
-        if (e.altKey && !e.ctrlKey && (e.key === 'r' || e.key === 'R' || e.key === 'p' || e.key === 'P' || e.code === 'KeyR' || e.code === 'KeyP')) {
+        var k = e.code === 'KeyR' || lower(e.key) === 'r' ? 'R' : e.code === 'KeyP' || lower(e.key) === 'p' ? 'P' : e.code === 'KeyU' || lower(e.key) === 'u' ? 'D' : '';
+        if (e.altKey && !e.ctrlKey && k) {
             e.preventDefault();
             if (S.view !== 'entry') show('entry');
-            setType(e.code === 'KeyP' || lower(e.key) === 'p' ? 'P' : 'R');
+            setType(k);
             if (!S.form.editing) renderDay();
             $('rParty').focus();
         }
@@ -652,24 +724,28 @@
     }
     function save() {
         closeSuggest();
+        var due = S.form.type === 'D';
         var e = {
             type: S.form.type, date: $('rDate').value,
             party: canonical('party', $('rParty').value), amount: parseAmount($('rAmount').value),
-            mode: S.form.mode, account: isCash(S.form.mode) ? CASH : S.form.account,
-            service: canonical('service', $('rService').value), ref: $('rRef').closest('[hidden]') ? '' : $('rRef').value.trim(), remark: $('rRemark').value.trim()
+            mode: due ? '' : S.form.mode, account: due ? '' : isCash(S.form.mode) ? CASH : S.form.account,
+            service: canonical('service', $('rService').value), ref: due || $('rRef').closest('[hidden]') ? '' : $('rRef').value.trim(), remark: $('rRemark').value.trim(),
+            against: S.form.type === 'R' && !$('rAgainstWrap').hidden && $('rAgainst').checked ? 'due' : ''
         };
         if (!/^\d{4}-\d{2}-\d{2}$/.test(e.date)) return fieldError('rDate', 'Choose the date.');
         if (!e.party) return fieldError('rParty', 'Enter the party.');
         if (!(e.amount > 0)) return fieldError('rAmount', 'Enter an amount above zero.');
-        if (!e.mode) return fieldError('rMode', 'Choose the mode.');
-        if (!e.account) return fieldError('rAccount', 'Choose the account the money ' + (e.type === 'P' ? 'went out of.' : 'came into.'));
-        if (e.type === 'R' && !e.service) return fieldError('rService', 'Choose the service for this receipt.');
+        if (!due && !e.mode) return fieldError('rMode', 'Choose the mode.');
+        if (!due && !e.account) return fieldError('rAccount', 'Choose the account the money ' + (e.type === 'P' ? 'went out of.' : 'came into.'));
+        if (e.type !== 'P' && !e.service) return fieldError('rService', 'Choose the service for this ' + tw(e.type) + '.');
         if (e.date > addDays(today(), 7) && !window.confirm('The date ' + nice(e.date) + ' is in the future. Save anyway?')) { $('rDate').focus(); return false; }
-        store(PKEY, { mode: e.mode, account: e.account === CASH ? (lastPrefs().account || '') : e.account });
-        if (isCash(e.mode)) store(PKEY, { mode: e.mode, account: lastPrefs().account || '' });
+        if (!due) {
+            store(PKEY, { mode: e.mode, account: e.account === CASH ? (lastPrefs().account || '') : e.account });
+            if (isCash(e.mode)) store(PKEY, { mode: e.mode, account: lastPrefs().account || '' });
+        }
         var editing = S.form.editing, id = editing || uid();
         change(editing ? 'edit' : 'add', id, e);
-        var what = (e.type === 'P' ? 'Payment ' : 'Receipt ') + money(e.amount) + ' · ' + e.party;
+        var what = (e.type === 'P' ? 'Payment ' : e.type === 'D' ? 'Due ' : e.against ? 'Receipt against due ' : 'Receipt ') + money(e.amount) + ' · ' + e.party;
         if (editing) toast('Saved changes: ' + what);
         else toast('Saved ' + what.charAt(0).toLowerCase() + what.slice(1), false, { label: 'Undo', run: function () { change('delete', id); renderCurrent(); toast('Entry removed.'); } });
         resetForm(true);
@@ -684,12 +760,14 @@
         S.form.editing = id; S.form.touched = { mode: 1, account: 1 };
         setType(e.type);
         $('rDate').value = e.date; $('rParty').value = e.party; $('rAmount').value = money(e.amount, true);
-        S.form.mode = e.mode; S.form.account = e.account;
+        if (e.type !== 'D') { S.form.mode = e.mode; S.form.account = e.account; }
         $('rService').value = e.service; $('rRef').value = e.ref; $('rRemark').value = e.remark;
         $('rPartyHint').innerHTML = ''; $('rAmountHint').textContent = '';
+        S.form.against = isAgainst(e);
         paintModeAccount();
+        updateAgainst();
         $('rEditing').hidden = false;
-        $('rEditingText').textContent = 'Editing the ' + (e.type === 'P' ? 'payment' : 'receipt') + ' of ' + nice(e.date) + (e.addedBy ? ' (entered by ' + e.addedBy + ')' : '');
+        $('rEditingText').textContent = 'Editing the ' + tw(e.type) + ' of ' + nice(e.date) + (e.addedBy ? ' (entered by ' + e.addedBy + ')' : '');
         $('rForm').classList.add('editing');
         setType(e.type);
         renderDay();
@@ -701,9 +779,11 @@
         show('entry');
         resetForm(true);
         setType(e.type);
-        $('rParty').value = e.party; S.form.mode = e.mode; S.form.account = e.account; S.form.touched = { mode: 1, account: 1 };
+        $('rParty').value = e.party; if (e.type !== 'D') { S.form.mode = e.mode; S.form.account = e.account; S.form.touched = { mode: 1, account: 1 }; }
         $('rService').value = e.service; $('rRemark').value = e.remark;
+        S.form.against = null;
         paintModeAccount();
+        updateAgainst();
         $('rAmount').focus();
     }
     function removeEntry(id) {
@@ -712,10 +792,10 @@
         change('delete', id);
         if (S.form.editing === id) resetForm(true);
         renderCurrent();
-        toast('Deleted ' + (e.type === 'P' ? 'payment ' : 'receipt ') + money(e.amount) + ' · ' + e.party + '. It can be restored from Reports.', false,
+        toast('Deleted ' + tw(e.type) + ' ' + money(e.amount) + ' · ' + e.party + '. It can be restored from Reports.', false,
             { label: 'Undo', run: function () { if (S.entries[id]) change('restore', id); else change('add', id, pickFields(e)); renderCurrent(); } });
     }
-    function pickFields(e) { var o = {}; ['type', 'date', 'party', 'amount', 'mode', 'account', 'service', 'remark', 'ref'].forEach(function (k) { o[k] = e[k]; }); return o; }
+    function pickFields(e) { var o = {}; ['type', 'date', 'party', 'amount', 'mode', 'account', 'service', 'remark', 'ref', 'against'].forEach(function (k) { o[k] = e[k]; }); return o; }
 
     /* the list under the form */
     function rowsTable(list, opts) {
@@ -724,12 +804,13 @@
             '<th>Party</th><th class="hide-xs">Service</th><th class="hide-sm">Mode · account</th><th class="num">Amount</th><th class="hide-sm">Remark</th><th class="r-act"><span class="sr">Actions</span></th></tr></thead><tbody>' +
             list.map(function (e) {
                 var st = e.error ? '<i class="fas fa-triangle-exclamation r-st bad" title="' + esc(e.error) + '"></i>' : e.pending ? '<i class="fas fa-circle-notch fa-spin r-st" title="Saving"></i>' : '';
-                return '<tr data-id="' + esc(e.id) + '" class="' + (e.type === 'P' ? 'pay' : 'rec') + (S.form.editing === e.id ? ' editing' : '') + '">' +
+                var cls = e.type === 'P' ? 'out' : e.type === 'D' ? 'due' : 'in';
+                return '<tr data-id="' + esc(e.id) + '" class="' + (e.type === 'P' ? 'pay' : e.type === 'D' ? 'due' : 'rec') + (S.form.editing === e.id ? ' editing' : '') + '">' +
                     (opts.date ? '<td class="nowrap">' + esc(niceShort(e.date)) + '</td>' : '') +
-                    '<td><span class="r-dir ' + (e.type === 'P' ? 'out' : 'in') + '" title="' + (e.type === 'P' ? 'Payment' : 'Receipt') + '">' + (e.type === 'P' ? 'P' : 'R') + '</span> ' + esc(e.party) + ' ' + st + '</td>' +
+                    '<td><span class="r-dir ' + cls + '" title="' + tw(e.type).replace(/^./, function (c) { return c.toUpperCase(); }) + '">' + (e.type === 'P' ? 'P' : e.type === 'D' ? 'D' : 'R') + '</span> ' + esc(e.party) + ' ' + st + '</td>' +
                     '<td class="hide-xs">' + esc(e.service) + '</td>' +
-                    '<td class="hide-sm">' + esc(e.mode) + (isCash(e.mode) ? '' : ' · ' + esc(e.account)) + (e.ref ? ' <span class="v-muted">#' + esc(e.ref) + '</span>' : '') + '</td>' +
-                    '<td class="num r-amt ' + (e.type === 'P' ? 'out' : 'in') + '">' + (e.type === 'P' ? '−' : '+') + money(e.amount) + '</td>' +
+                    '<td class="hide-sm">' + (e.type === 'D' ? '<span class="v-muted">to collect</span>' : esc(e.mode) + (isCash(e.mode) ? '' : ' · ' + esc(e.account)) + (e.ref ? ' <span class="v-muted">#' + esc(e.ref) + '</span>' : '') + (isAgainst(e) ? ' <span class="r-tag due">against due</span>' : '')) + '</td>' +
+                    '<td class="num r-amt ' + cls + '">' + (e.type === 'P' ? '−' : e.type === 'D' ? '' : '+') + money(e.amount) + '</td>' +
                     '<td class="hide-sm v-muted">' + esc(e.remark) + '</td>' +
                     '<td class="r-act"><button type="button" class="r-ico" data-act="edit" title="Edit"><i class="fas fa-pen"></i></button>' +
                     '<button type="button" class="r-ico" data-act="copy" title="New entry like this"><i class="far fa-copy"></i></button>' +
@@ -752,9 +833,8 @@
         var list;
         if (S.dayTab === 'day') list = live().filter(function (e) { return e.date === d; }).sort(function (a, b) { return String(b.addedAt).localeCompare(String(a.addedAt)); });
         else list = live().sort(function (a, b) { return String(b.addedAt).localeCompare(String(a.addedAt)); }).slice(0, 50);
-        var rin = 0, rout = 0;
-        list.forEach(function (e) { if (e.type === 'P') rout += e.amount; else rin += e.amount; });
-        $('rDayTotals').innerHTML = S.dayTab === 'day' ? '<span class="in">Received ' + money(rin) + '</span><span class="out">Paid ' + money(rout) + '</span><span>Net ' + money(rin - rout) + '</span>' : '';
+        var rin = sum(list, 'R'), rout = sum(list, 'P'), rdue = sum(list, 'D');
+        $('rDayTotals').innerHTML = S.dayTab === 'day' ? '<span class="in">Received ' + money(rin) + '</span><span class="out">Paid ' + money(rout) + '</span>' + (rdue ? '<span class="due">Due ' + money(rdue) + '</span>' : '') + '<span>Net ' + money(rin - rout) + '</span>' : '';
         var box = $('rDayList');
         box.innerHTML = rowsTable(list, { date: S.dayTab !== 'day', empty: S.dayTab === 'day' ? 'Nothing entered for this date yet' : 'No entries yet', emptySub: S.dayTab === 'day' ? 'Entries you save appear here straight away.' : '' });
         bindRows(box);
@@ -764,8 +844,10 @@
     });
     function renderSide() {
         var t = today(), rin = 0, rout = 0, n = 0;
-        live().forEach(function (e) { if (e.date !== t) return; n++; if (e.type === 'P') rout += e.amount; else rin += e.amount; });
+        live().forEach(function (e) { if (e.date !== t) return; n++; if (e.type === 'P') rout += e.amount; else if (e.type === 'R') rin += e.amount; });
         $('rSideIn').textContent = money(rin); $('rSideOut').textContent = money(rout);
+        var tc = toCollect();
+        $('rSideDue').textContent = money(tc.total);
         $('rSideCount').textContent = n + ' entr' + (n === 1 ? 'y' : 'ies');
     }
 
@@ -806,13 +888,15 @@
         $('rOvPeriod').onclick = function (e) { var b = e.target.closest('[data-p]'); if (b) { S.ovPeriod = b.dataset.p; renderOverview(); } };
         var p = period(S.ovPeriod), all = live(), list = all.filter(function (e) { return inRange(e, p); });
         $('rOvRange').textContent = p.from === p.to ? nice(p.from) : nice(p.from) + ' – ' + nice(p.to);
-        var rin = sum(list, 'R'), rout = sum(list, 'P');
-        var nr = list.filter(function (e) { return e.type === 'R'; }).length, np = list.length - nr;
+        var rin = sum(list, 'R'), rout = sum(list, 'P'), rdue = sum(list, 'D');
+        var nr = list.filter(function (e) { return e.type === 'R'; }).length, np = list.filter(function (e) { return e.type === 'P'; }).length;
+        var tc = toCollect();
         $('rOvTiles').innerHTML =
             tile('Received', money(rin), nr + ' receipt' + (nr === 1 ? '' : 's'), 'in') +
             tile('Paid', money(rout), np + ' payment' + (np === 1 ? '' : 's'), 'out') +
             tile('Net', money(rin - rout), rin - rout >= 0 ? 'more received than paid' : 'more paid than received', '') +
-            tile('Entries', String(list.length), new Set(list.map(function (e) { return lower(e.party); })).size + ' parties', '');
+            tile('To collect', money(tc.total), tc.n + ' part' + (tc.n === 1 ? 'y' : 'ies') + ' · as on today' + (rdue ? ' · ' + money(rdue) + ' marked due this period' : ''), 'due');
+        renderCollect();
         // balances
         var accs = [CASH].concat(visible('account'));
         all.forEach(function (e) { if (e.account && accs.indexOf(e.account) < 0) accs.push(e.account); });
@@ -826,18 +910,18 @@
         monthChart($('rChMonths'), all, fy.from);
         barList($('rChService'), group(list.filter(function (e) { return e.type === 'R'; }), 'service'), 'in', 'No receipts in this period');
         barList($('rChParty'), group(list.filter(function (e) { return e.type === 'R'; }), 'party').slice(0, 10), 'in', 'No receipts in this period');
-        barList($('rChMode'), group(list, 'mode', true), 'both', 'No entries in this period');
+        barList($('rChMode'), group(noDues(list), 'mode', true), 'both', 'No entries in this period');
         barList($('rChPay'), group(list.filter(function (e) { return e.type === 'P'; }), 'service'), 'out', 'No payments in this period');
     }
     function tile(label, num, sub, cls) {
-        return '<div class="v-panel v-stat r-stat ' + cls + '"><span class="v-stat-label">' + esc(label) + '</span><span class="v-stat-num">' + esc(num) + '</span><span class="v-stat-sub">' + esc(sub) + '</span></div>';
+        return '<div class="v-panel v-stat r-stat ' + cls + '"' + (cls === 'due' ? ' data-go="dues" role="button" tabindex="0" title="See all dues"' : '') + '><span class="v-stat-label">' + esc(label) + '</span><span class="v-stat-num">' + esc(num) + '</span><span class="v-stat-sub">' + esc(sub) + '</span></div>';
     }
     function balance(account, upto) {
         var open = (S.settings.openings || {})[account] || null;
         var from = open && open.date ? open.date : '0000-01-01';
         var bal = open ? Number(open.amount) || 0 : 0;
         live().forEach(function (e) {
-            if (e.account !== account || e.date < from || e.date > upto) return;
+            if (e.type === 'D' || e.account !== account || e.date < from || e.date > upto) return;
             bal += e.type === 'P' ? -e.amount : e.amount;
         });
         return { bal: Math.round(bal * 100) / 100, open: open && (open.amount || open.date) ? open : null };
@@ -846,10 +930,33 @@
         var m = {};
         list.forEach(function (e) {
             var k = e[key] || (key === 'service' ? (e.type === 'P' ? '(no head)' : '(no service)') : '(none)');
-            var g = m[lower(k)] = m[lower(k)] || { name: k, r: 0, p: 0, n: 0 };
-            g.n++; if (e.type === 'P') g.p += e.amount; else g.r += e.amount;
+            var g = m[lower(k)] = m[lower(k)] || { name: k, r: 0, p: 0, d: 0, n: 0 };
+            g.n++; if (e.type === 'P') g.p += e.amount; else if (e.type === 'D') g.d += e.amount; else g.r += e.amount;
         });
-        return Object.keys(m).map(function (k) { return m[k]; }).sort(function (a, b) { return (b.r + b.p) - (a.r + a.p); });
+        return Object.keys(m).map(function (k) { return m[k]; }).sort(function (a, b) { return (b.r + b.p + b.d) - (a.r + a.p + a.d); });
+    }
+    /* "To collect": who owes money now, biggest first */
+    function renderCollect() {
+        var box = $('rChDue');
+        var rows = Object.keys(S.dues || {}).map(function (k) { return S.dues[k]; }).filter(function (x) { return x.out > 0.004; })
+            .sort(function (a, b) { return b.out - a.out; });
+        if (!rows.length) { box.innerHTML = '<div class="r-chart-empty">Nothing to collect. Mark an amount as due with the Due button on New entry.</div>'; return; }
+        var max = rows[0].out, shown = rows.slice(0, 12);
+        box.innerHTML = '<ul class="r-bars r-collect">' + shown.map(function (x) {
+            var d = daysSince(x.since);
+            return '<li data-party="' + esc(x.name) + '" data-tip="' + esc(x.name + ' · ' + money(x.out) + ' to collect · pending since ' + nice(x.since) + (x.services.length ? ' · ' + x.services.join(', ') : '')) + '" role="button" tabindex="0">' +
+                '<span class="r-bar-name" title="' + esc(x.name) + '">' + esc(x.name) + '<span class="r-collect-sub">' + (d === 0 ? 'today' : d + ' day' + (d === 1 ? '' : 's')) + (x.services.length ? ' · ' + esc(x.services.join(', ')) : '') + '</span></span>' +
+                '<span class="r-bar-cells"><span class="r-bar-track"><span class="r-bar due" style="width:' + Math.max(1.5, x.out / max * 100) + '%"></span><span class="r-bar-val">' + money(x.out) + '</span></span></span></li>';
+        }).join('') + '</ul>' + (rows.length > shown.length ? '<button type="button" class="v-link r-collect-more" data-go="dues">See all ' + rows.length + ' parties</button>' : '');
+    }
+    document.addEventListener('click', function (e) {
+        var li = e.target.closest && e.target.closest('#rChDue li[data-party]');
+        if (li) { openStatement(li.dataset.party); return; }
+        var go = e.target.closest && e.target.closest('#view-overview [data-go="dues"]');
+        if (go) { show('reports'); $('rpType').value = 'dues'; S.rep.sort = null; renderReport(); }
+    });
+    function openStatement(party) {
+        show('reports'); $('rpType').value = 'statement'; $('rpParty').value = party; $('rpPeriod').value = 'all'; setPeriodDates(); S.rep.sort = null; renderReport();
     }
     /* Horizontal bars with the value at the tip; one series (or receipts + payments side by side for "both") */
     function barList(box, rows, which, empty) {
@@ -870,7 +977,7 @@
             var dt = new Date(y, 3 + i, 1), key = dt.getFullYear() + '-' + pad(dt.getMonth() + 1);
             months.push({ key: key, label: dt.toLocaleDateString('en-IN', { month: 'short' }), long: dt.toLocaleDateString('en-IN', { month: 'long', year: 'numeric' }), r: 0, p: 0 });
         }
-        all.forEach(function (e) { var m = months.filter(function (x) { return x.key === e.date.slice(0, 7); })[0]; if (m) { if (e.type === 'P') m.p += e.amount; else m.r += e.amount; } });
+        all.forEach(function (e) { if (e.type === 'D') return; var m = months.filter(function (x) { return x.key === e.date.slice(0, 7); })[0]; if (m) { if (e.type === 'P') m.p += e.amount; else m.r += e.amount; } });
         var max = Math.max.apply(null, months.map(function (m) { return Math.max(m.r, m.p); }));
         if (!max) { box.innerHTML = '<div class="r-chart-empty">No entries in ' + fyLabel(fyFrom) + ' yet</div>'; return; }
         var step = niceStep(max / 4), top = Math.ceil(max / step) * step;
@@ -910,7 +1017,7 @@
        Reports
        --------------------------------------------------------------- */
     var REPORTS = {
-        day: 'Day book', party: 'Party-wise summary', statement: 'Party statement', service: 'Service-wise summary',
+        day: 'Day book', dues: 'Dues to collect', party: 'Party-wise summary', statement: 'Party statement', service: 'Service-wise summary',
         account: 'Account and mode summary', book: 'Cash / bank book', month: 'Month-wise summary'
     };
     function initReports() {
@@ -953,13 +1060,13 @@
     }
     function matches(e, f, ignoreDates) {
         if (!ignoreDates && (e.date < f.from || e.date > f.to)) return false;
-        if (f.kind && e.type !== f.kind) return false;
+        if (f.kind && (f.kind === 'A' ? !isAgainst(e) : e.type !== f.kind)) return false;
         if (f.party && lower(e.party) !== lower(f.party)) return false;
         if (f.service && lower(e.service) !== lower(f.service)) return false;
         if (f.mode && lower(e.mode) !== lower(f.mode)) return false;
         if (f.account && e.account !== f.account) return false;
         if (f.q) {
-            var hay = lower([e.party, e.service, e.remark, e.ref, e.mode, e.account, e.amount, money(e.amount, true)].join(' '));
+            var hay = lower([e.party, e.service, e.remark, e.ref, e.mode, e.account, e.amount, money(e.amount, true), e.type === 'D' ? 'due' : '', isAgainst(e) ? 'against due' : ''].join(' '));
             if (hay.indexOf(f.q) < 0) return false;
         }
         return true;
@@ -972,7 +1079,7 @@
     }
     function filterText(f) {
         var parts = [];
-        if (f.kind) parts.push(f.kind === 'R' ? 'Receipts only' : 'Payments only');
+        if (f.kind) parts.push(f.kind === 'R' ? 'Receipts only' : f.kind === 'D' ? 'Dues only' : f.kind === 'A' ? 'Receipts against due' : 'Payments only');
         if (f.party) parts.push('Party: ' + f.party);
         if (f.service) parts.push('Service: ' + f.service);
         if (f.mode) parts.push('Mode: ' + f.mode);
@@ -988,43 +1095,93 @@
         var R = { title: REPORTS[f.type], period: periodText(f), filters: filterText(f), head: [], rows: [], foot: null, note: '', ids: [], cls: [] };
         var bySort = function (a, b) { return a.date.localeCompare(b.date) || String(a.addedAt).localeCompare(String(b.addedAt)); };
         var mm = function (n) { return n ? money(n, true) : ''; };
-        var tot = function (l) { var r = sum(l, 'R'), p = sum(l, 'P'); return { r: r, p: p, n: r - p }; };
+        var tot = function (l) { var r = sum(l, 'R'), p = sum(l, 'P'); return { r: r, p: p, n: r - p, d: sum(l, 'D') }; };
+        var asOn = f.to >= today() ? '' : f.to;                                 // dues: never "as on" a future date
         if (f.type === 'day') {
             list.sort(bySort);
-            R.head = [{ t: 'Date' }, { t: 'Party' }, { t: 'Service' }, { t: 'Mode' }, { t: 'Account' }, { t: 'Ref' }, { t: 'Remark' }, { t: 'Receipt', num: 1 }, { t: 'Payment', num: 1 }];
+            R.head = [{ t: 'Date' }, { t: 'Party' }, { t: 'Service' }, { t: 'Mode' }, { t: 'Account' }, { t: 'Ref' }, { t: 'Remark' }, { t: 'Due', num: 1 }, { t: 'Receipt', num: 1 }, { t: 'Payment', num: 1 }];
             list.forEach(function (e) {
-                R.rows.push([nice(e.date), e.party, e.service, e.mode, e.account === CASH ? 'Cash' : e.account, e.ref, e.remark + (e.deleted ? ' (deleted)' : ''), e.type === 'R' ? mm(e.amount) : '', e.type === 'P' ? mm(e.amount) : '']);
-                R.ids.push(e.id); R.cls.push(e.deleted ? 'deleted' : '');
+                R.rows.push([nice(e.date), e.party, e.service, e.type === 'D' ? '' : e.mode, e.type === 'D' ? '' : e.account === CASH ? 'Cash' : e.account, e.ref,
+                    [isAgainst(e) ? 'Against due' : '', e.remark, e.deleted ? '(deleted)' : ''].filter(Boolean).join(' · '),
+                    e.type === 'D' ? mm(e.amount) : '', e.type === 'R' ? mm(e.amount) : '', e.type === 'P' ? mm(e.amount) : '']);
+                R.ids.push(e.id); R.cls.push((e.deleted ? 'deleted' : '') + (e.type === 'D' ? ' due' : ''));
             });
             var t = tot(list.filter(function (e) { return !e.deleted; }));
-            R.foot = ['Total (' + list.filter(function (e) { return !e.deleted; }).length + ' entries)', '', '', '', '', '', 'Net ' + money(t.n, true), money(t.r, true), money(t.p, true)];
+            R.foot = ['Total (' + list.filter(function (e) { return !e.deleted; }).length + ' entries)', '', '', '', '', '', 'Net ' + money(t.n, true), money(t.d, true), money(t.r, true), money(t.p, true)];
+        } else if (f.type === 'dues') {
+            // who owes what, as on the end of the period
+            var dm = duesAsOn(asOn);
+            var drows = Object.keys(dm).map(function (k) { return dm[k]; }).filter(function (x) {
+                if (Math.abs(x.out) < 0.005) return false;
+                if (f.party && lower(x.name) !== lower(f.party)) return false;
+                if (f.service && !x.services.some(function (v) { return lower(v) === lower(f.service); })) return false;
+                if (f.q && lower(x.name + ' ' + x.services.join(' ')).indexOf(f.q) < 0) return false;
+                return true;
+            }).sort(function (a, b) { return b.out - a.out; });
+            R.title = 'Dues to collect';
+            R.period = 'As on ' + (asOn ? nice(asOn) : 'today');
+            R.filters = [f.party ? 'Party: ' + f.party : '', f.service ? 'Service: ' + f.service : '', f.q ? 'Search: “' + $('rpSearch').value.trim() + '”' : ''].filter(Boolean).join(' · ');
+            R.head = [{ t: 'Party' }, { t: 'For' }, { t: 'Pending since' }, { t: 'Days', num: 1 }, { t: 'Marked due', num: 1 }, { t: 'Received against', num: 1 }, { t: 'To collect', num: 1 }];
+            var dt = { d: 0, g: 0, o: 0 };
+            drows.forEach(function (x) {
+                R.rows.push([x.name, x.services.join(', '), x.since ? nice(x.since) : '', x.since ? String(daysSince(x.since)) : '', mm(x.due), mm(x.got), x.out < 0 ? money(-x.out, true) + ' advance' : money(x.out, true)]);
+                R.ids.push(''); R.cls.push(x.out < 0 ? 'advance' : ''); (R.parties = R.parties || []).push(x.name);
+                dt.d += x.due; dt.g += x.got; dt.o += x.out;
+            });
+            R.foot = ['Total (' + drows.length + ' part' + (drows.length === 1 ? 'y' : 'ies') + ')', '', '', '', money(dt.d, true), money(dt.g, true), money(dt.o, true)];
+            R.note = 'A receipt lowers a due only when “Against due” was ticked on it. Click a party for its statement.';
         } else if (f.type === 'party' || f.type === 'service') {
             var g = group(list, f.type);
-            R.head = [{ t: f.type === 'party' ? 'Party' : 'Service' }, { t: 'Receipts', num: 1 }, { t: 'Payments', num: 1 }, { t: 'Net', num: 1 }, { t: 'Entries', num: 1 }, { t: 'Last date' }];
+            var dp = f.type === 'party' ? duesAsOn(asOn) : null;
+            R.head = [{ t: f.type === 'party' ? 'Party' : 'Service' }, { t: 'Receipts', num: 1 }, { t: 'Payments', num: 1 }, { t: 'Net', num: 1 }, { t: 'Marked due', num: 1 }].concat(dp ? [{ t: 'To collect', num: 1 }] : []).concat([{ t: 'Entries', num: 1 }, { t: 'Last date' }]);
+            var collect = 0;
             g.forEach(function (x) {
                 var last = list.filter(function (e) { return lower(e[f.type] || (f.type === 'service' ? (e.type === 'P' ? '(no head)' : '(no service)') : '(none)')) === lower(x.name); }).map(function (e) { return e.date; }).sort().pop();
-                R.rows.push([x.name, mm(x.r), mm(x.p), money(x.r - x.p, true), String(x.n), nice(last)]);
+                var o = dp && dp[lower(x.name)] ? dp[lower(x.name)].out : 0;
+                collect += o;
+                R.rows.push([x.name, mm(x.r), mm(x.p), money(x.r - x.p, true), mm(x.d)].concat(dp ? [o ? money(o, true) : ''] : []).concat([String(x.n), nice(last)]));
+                if (f.type === 'party') (R.parties = R.parties || []).push(x.name);
             });
             var t2 = tot(list);
-            R.foot = ['Total (' + g.length + ')', money(t2.r, true), money(t2.p, true), money(t2.n, true), String(list.length), ''];
+            R.foot = ['Total (' + g.length + ')', money(t2.r, true), money(t2.p, true), money(t2.n, true), money(t2.d, true)].concat(dp ? [money(collect, true)] : []).concat([String(list.length), '']);
+            if (dp) R.note = '“To collect” is as on ' + (asOn ? nice(asOn) : 'today') + '. Click a party for its statement.';
         } else if (f.type === 'statement') {
             if (!f.party) { R.note = 'Choose a party above to see its statement.'; return R; }
-            var before = pool.filter(function (e) { return matches(e, Object.assign({}, f, { to: addDays(f.from === '0000-01-01' ? '0001-01-02' : f.from, -1), from: '0000-01-01' })); });
-            var open = tot(before).n, bal = open;
+            var beforeF = Object.assign({}, f, { to: addDays(f.from === '0000-01-01' ? '0001-01-02' : f.from, -1), from: '0000-01-01' });
+            var before = pool.filter(function (e) { return matches(e, beforeF); });
+            var hasDue = pool.some(function (e) { return lower(e.party) === lower(f.party) && (e.type === 'D' || isAgainst(e)); });
             list.sort(bySort);
-            R.head = [{ t: 'Date' }, { t: 'Particulars' }, { t: 'Mode' }, { t: 'Receipt', num: 1 }, { t: 'Payment', num: 1 }, { t: 'Balance', num: 1 }];
-            if (f.from !== '0000-01-01') R.rows.push([nice(f.from), 'Opening (received less paid before this date)', '', '', '', money(open, true)]), R.ids.push(''), R.cls.push('open');
-            list.forEach(function (e) {
-                bal += e.type === 'R' ? e.amount : -e.amount;
-                R.rows.push([nice(e.date), [e.service, e.remark, e.ref ? '#' + e.ref : ''].filter(Boolean).join(' · '), e.mode + (isCash(e.mode) ? '' : ' · ' + e.account), e.type === 'R' ? mm(e.amount) : '', e.type === 'P' ? mm(e.amount) : '', money(bal, true)]);
-                R.ids.push(e.id); R.cls.push('');
-            });
-            var t3 = tot(list);
             R.title = 'Party statement: ' + f.party;
-            R.foot = ['Total', '', '', money(t3.r, true), money(t3.p, true), money(bal, true)];
+            if (hasDue) {
+                // running "to collect": a due adds, a receipt against due takes off
+                var dueStep = function (e) { return e.type === 'D' ? e.amount : isAgainst(e) ? -e.amount : 0; };
+                var ob = before.reduce(function (a, e) { return a + dueStep(e); }, 0), run = ob;
+                R.head = [{ t: 'Date' }, { t: 'Particulars' }, { t: 'Mode' }, { t: 'Due', num: 1 }, { t: 'Receipt', num: 1 }, { t: 'Payment', num: 1 }, { t: 'To collect', num: 1 }];
+                if (f.from !== '0000-01-01') R.rows.push([nice(f.from), 'Opening (to collect before this date)', '', '', '', '', money(ob, true)]), R.ids.push(''), R.cls.push('open');
+                list.forEach(function (e) {
+                    run += dueStep(e);
+                    R.rows.push([nice(e.date), [e.type === 'D' ? 'Due' : isAgainst(e) ? 'Against due' : '', e.service, e.remark, e.ref ? '#' + e.ref : ''].filter(Boolean).join(' · '),
+                        e.type === 'D' ? '' : e.mode + (isCash(e.mode) ? '' : ' · ' + e.account), e.type === 'D' ? mm(e.amount) : '', e.type === 'R' ? mm(e.amount) : '', e.type === 'P' ? mm(e.amount) : '', money(run, true)]);
+                    R.ids.push(e.id); R.cls.push(e.type === 'D' ? 'due' : '');
+                });
+                var t3d = tot(list);
+                R.foot = ['Total', '', '', money(t3d.d, true), money(t3d.r, true), money(t3d.p, true), money(run, true)];
+                R.note = '“To collect” goes up with each due and down with each receipt marked “Against due”.';
+            } else {
+                var open = tot(before).n, bal = open;
+                R.head = [{ t: 'Date' }, { t: 'Particulars' }, { t: 'Mode' }, { t: 'Receipt', num: 1 }, { t: 'Payment', num: 1 }, { t: 'Balance', num: 1 }];
+                if (f.from !== '0000-01-01') R.rows.push([nice(f.from), 'Opening (received less paid before this date)', '', '', '', money(open, true)]), R.ids.push(''), R.cls.push('open');
+                list.forEach(function (e) {
+                    bal += e.type === 'R' ? e.amount : -e.amount;
+                    R.rows.push([nice(e.date), [e.service, e.remark, e.ref ? '#' + e.ref : ''].filter(Boolean).join(' · '), e.mode + (isCash(e.mode) ? '' : ' · ' + e.account), e.type === 'R' ? mm(e.amount) : '', e.type === 'P' ? mm(e.amount) : '', money(bal, true)]);
+                    R.ids.push(e.id); R.cls.push('');
+                });
+                var t3 = tot(list);
+                R.foot = ['Total', '', '', money(t3.r, true), money(t3.p, true), money(bal, true)];
+            }
         } else if (f.type === 'account') {
             var m = {};
-            list.forEach(function (e) {
+            noDues(list).forEach(function (e) {
                 var k = (e.account === CASH ? 'Cash in hand' : e.account) + '\u0000' + e.mode;
                 var x = m[k] = m[k] || { a: e.account === CASH ? 'Cash in hand' : e.account, mo: e.mode, r: 0, p: 0, n: 0 };
                 x.n++; if (e.type === 'P') x.p += e.amount; else x.r += e.amount;
@@ -1037,7 +1194,7 @@
             var acc = f.account || CASH;
             R.title = (acc === CASH ? 'Cash book' : 'Bank book: ' + acc);
             var ff = Object.assign({}, f, { account: acc });
-            var rows = pool.filter(function (e) { return matches(e, ff); }).sort(bySort);
+            var rows = noDues(pool).filter(function (e) { return matches(e, ff); }).sort(bySort);
             var ob = balance(acc, f.from === '0000-01-01' ? '0000-01-01' : addDays(f.from, -1)).bal;
             var openSet = (S.settings.openings || {})[acc];
             if (f.from === '0000-01-01') ob = openSet ? Number(openSet.amount) || 0 : 0;
@@ -1054,11 +1211,11 @@
             if (!f.account) R.note = 'Showing the cash book. Choose an account above for a bank book.';
         } else if (f.type === 'month') {
             var mo = {};
-            list.forEach(function (e) { var k = e.date.slice(0, 7); var x = mo[k] = mo[k] || { r: 0, p: 0, n: 0 }; x.n++; if (e.type === 'P') x.p += e.amount; else x.r += e.amount; });
-            R.head = [{ t: 'Month' }, { t: 'Receipts', num: 1 }, { t: 'Payments', num: 1 }, { t: 'Net', num: 1 }, { t: 'Entries', num: 1 }];
-            Object.keys(mo).sort().forEach(function (k) { var x = mo[k]; R.rows.push([new Date(k + '-01T00:00:00').toLocaleDateString('en-IN', { month: 'long', year: 'numeric' }), mm(x.r), mm(x.p), money(x.r - x.p, true), String(x.n)]); });
+            list.forEach(function (e) { var k = e.date.slice(0, 7); var x = mo[k] = mo[k] || { r: 0, p: 0, d: 0, n: 0 }; x.n++; if (e.type === 'P') x.p += e.amount; else if (e.type === 'D') x.d += e.amount; else x.r += e.amount; });
+            R.head = [{ t: 'Month' }, { t: 'Receipts', num: 1 }, { t: 'Payments', num: 1 }, { t: 'Net', num: 1 }, { t: 'Marked due', num: 1 }, { t: 'Entries', num: 1 }];
+            Object.keys(mo).sort().forEach(function (k) { var x = mo[k]; R.rows.push([new Date(k + '-01T00:00:00').toLocaleDateString('en-IN', { month: 'long', year: 'numeric' }), mm(x.r), mm(x.p), money(x.r - x.p, true), mm(x.d), String(x.n)]); });
             var t6 = tot(list);
-            R.foot = ['Total', money(t6.r, true), money(t6.p, true), money(t6.n, true), String(list.length)];
+            R.foot = ['Total', money(t6.r, true), money(t6.p, true), money(t6.n, true), money(t6.d, true), String(list.length)];
         }
         // sorting by a column (summaries and day book)
         if (S.rep.sort && f.type !== 'statement' && f.type !== 'book') {
@@ -1070,7 +1227,9 @@
                 if (f.type === 'day' && c === 0) return dir * (S.entries[R.ids[a]].date.localeCompare(S.entries[R.ids[b]].date));
                 return dir * (x < y ? -1 : x > y ? 1 : 0);
             });
+            var P0 = R.parties;
             R.rows = idx.map(function (i) { return R.rows[i]; }); R.ids = idx.map(function (i) { return R.ids[i]; }); R.cls = idx.map(function (i) { return R.cls[i]; });
+            if (P0) R.parties = idx.map(function (i) { return P0[i]; });
         }
         return R;
     }
@@ -1083,19 +1242,22 @@
         if (R.note && !R.rows.length) { box.innerHTML = head + '<div class="v-empty"><i class="fas fa-user"></i><strong>' + esc(R.note) + '</strong></div>'; return; }
         if (!R.rows.length) { box.innerHTML = head + '<div class="v-empty"><i class="fas fa-magnifying-glass"></i><strong>Nothing matches</strong>Change the period or clear some filters.</div>'; return; }
         var sortable = $('rpType').value !== 'statement' && $('rpType').value !== 'book';
+        $('rpOut').classList.toggle('r-is-dues', $('rpType').value === 'dues');
         box.innerHTML = head + (R.note ? '<p class="v-muted v-small r-pad-x">' + esc(R.note) + '</p>' : '') +
             '<div class="r-table-wrap"><table class="v-list r-report"><thead><tr>' + R.head.map(function (h, i) {
                 var s = S.rep.sort && S.rep.sort.col === i ? (S.rep.sort.dir > 0 ? ' ↑' : ' ↓') : '';
                 return '<th class="' + (h.num ? 'num' : '') + (sortable ? ' sortable' : '') + '" data-col="' + i + '">' + esc(h.t) + s + '</th>';
             }).join('') + (R.ids.some(Boolean) ? '<th class="r-act"><span class="sr">Actions</span></th>' : '') + '</tr></thead><tbody>' +
             R.rows.map(function (r, i) {
-                var id = R.ids[i], e = id && S.entries[id];
-                return '<tr class="' + (R.cls[i] || '') + (id ? ' click' : '') + '"' + (id ? ' data-id="' + esc(id) + '"' : '') + '>' + r.map(function (c, j) { return '<td class="' + (R.head[j].num ? 'num' : '') + '">' + esc(c) + '</td>'; }).join('') +
+                var id = R.ids[i], e = id && S.entries[id], pt = R.parties && R.parties[i];
+                return '<tr class="' + (R.cls[i] || '') + (id || pt ? ' click' : '') + '"' + (id ? ' data-id="' + esc(id) + '"' : '') + (pt ? ' data-party="' + esc(pt) + '"' : '') + '>' + r.map(function (c, j) { return '<td class="' + (R.head[j].num ? 'num' : '') + '">' + esc(c) + '</td>'; }).join('') +
                     (R.ids.some(Boolean) ? '<td class="r-act">' + (e ? (e.deleted ? '<button type="button" class="v-btn v-btn--ghost v-btn--sm" data-act="restore">Restore</button>' : '<button type="button" class="r-ico" data-act="edit" title="Edit"><i class="fas fa-pen"></i></button>') : '') + '</td>' : '') + '</tr>';
             }).join('') + '</tbody>' + (R.foot ? '<tfoot><tr>' + R.foot.map(function (c, j) { return '<td class="' + (R.head[j] && R.head[j].num ? 'num' : '') + '">' + esc(c) + '</td>'; }).join('') + (R.ids.some(Boolean) ? '<td></td>' : '') + '</tr></tfoot>' : '') + '</table></div>';
         box.onclick = function (ev) {
             var th = ev.target.closest('th.sortable');
             if (th) { var col = Number(th.dataset.col); S.rep.sort = S.rep.sort && S.rep.sort.col === col ? { col: col, dir: -S.rep.sort.dir } : { col: col, dir: R.head[col].num ? -1 : 1 }; renderReport(); return; }
+            var trp = ev.target.closest('tr[data-party]');
+            if (trp) { openStatement(trp.dataset.party); return; }
             var tr = ev.target.closest('tr[data-id]');
             if (!tr) return;
             var act = ev.target.closest('[data-act]');
@@ -1152,7 +1314,7 @@
                 '<ul class="r-names">' + items.map(function (x) {
                     var s = stats[k][lower(x.n)];
                     return '<li class="' + (x.h ? 'hidden-item' : '') + '" data-name="' + esc(x.n) + '"><span class="r-names-n">' + esc(x.n) + (x.h ? ' <span class="v-badge idle">hidden</span>' : '') + '</span>' +
-                        '<span class="v-muted v-small r-names-s">' + (s ? s.n + ' entr' + (s.n === 1 ? 'y' : 'ies') + (k === 'party' && s.r ? ' · ' + money(s.r) + ' received' : '') + (s.last ? ' · last ' + niceShort(s.last) : '') : 'not used yet') + '</span>' +
+                        '<span class="v-muted v-small r-names-s">' + (s ? s.n + ' entr' + (s.n === 1 ? 'y' : 'ies') + (k === 'party' && s.r ? ' · ' + money(s.r) + ' received' : '') + (k === 'party' && S.dues[lower(x.n)] && S.dues[lower(x.n)].out > 0.004 ? ' · <span class="r-due-ink">' + money(S.dues[lower(x.n)].out) + ' to collect</span>' : '') + (s.last ? ' · last ' + niceShort(s.last) : '') : 'not used yet') + '</span>' +
                         '<span class="r-names-a"><button type="button" class="r-ico" data-act="rename" title="Rename"><i class="fas fa-pen"></i></button>' +
                         '<button type="button" class="r-ico" data-act="' + (x.h ? 'show' : 'hide') + '" title="' + (x.h ? 'Show in the entry form again' : 'Hide from the entry form (entries stay)') + '"><i class="far ' + (x.h ? 'fa-eye' : 'fa-eye-slash') + '"></i></button>' +
                         (k === 'party' ? '<button type="button" class="r-ico" data-act="statement" title="Statement"><i class="fas fa-file-lines"></i></button>' : '') + '</span></li>';
@@ -1174,7 +1336,7 @@
             card.querySelector('.r-names').onclick = function (e) {
                 var b = e.target.closest('[data-act]'); if (!b) return;
                 var name = b.closest('li').dataset.name, act = b.dataset.act;
-                if (act === 'statement') { show('reports'); $('rpType').value = 'statement'; $('rpParty').value = name; $('rpPeriod').value = 'fy'; setPeriodDates(); renderReport(); return; }
+                if (act === 'statement') { openStatement(name); return; }
                 if (act === 'rename') renameItem(kind, name);
                 else listOp(kind, act, name);
             };
