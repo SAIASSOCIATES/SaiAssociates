@@ -295,6 +295,7 @@ a.v-name { color: inherit; text-decoration: none; }
    Receipts & payments
    ===================================================================== */
 :root {
+    --rnp-build: 5;       /* update number; must match rnp.html and rnp.js */
     --in: #00909a;          /* receipts (marks) */
     --out: #b7791f;         /* payments (marks) */
     --in-ink: #0b6a70;      /* receipts (text) */

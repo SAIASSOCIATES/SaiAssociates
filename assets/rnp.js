@@ -1440,5 +1440,5 @@
         else showLogin('');
     }, 0);
 
-    window.RNP = { S: S, api: api, flush: flush, queue: function () { return queue; } };
+    window.RNP = { build: 5, S: S, api: api, flush: flush, queue: function () { return queue; } };   // build: update number, must match rnp.html and rnp.css
 })();
