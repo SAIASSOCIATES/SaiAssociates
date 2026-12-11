@@ -888,6 +888,7 @@
         $('rOvPeriod').onclick = function (e) { var b = e.target.closest('[data-p]'); if (b) { S.ovPeriod = b.dataset.p; renderOverview(); } };
         var p = period(S.ovPeriod), all = live(), list = all.filter(function (e) { return inRange(e, p); });
         $('rOvRange').textContent = p.from === p.to ? nice(p.from) : nice(p.from) + ' – ' + nice(p.to);
+        paintEye();
         var rin = sum(list, 'R'), rout = sum(list, 'P'), rdue = sum(list, 'D');
         var nr = list.filter(function (e) { return e.type === 'R'; }).length, np = list.filter(function (e) { return e.type === 'P'; }).length;
         var tc = toCollect();
@@ -913,9 +914,19 @@
         barList($('rChMode'), group(noDues(list), 'mode', true), 'both', 'No entries in this period');
         barList($('rChPay'), group(list.filter(function (e) { return e.type === 'P'; }), 'service'), 'out', 'No payments in this period');
     }
+    /* The four boxes keep their amounts hidden (xxxxx) until the eye button is pressed. */
+    var MASK = '₹ xxxxx';
     function tile(label, num, sub, cls) {
-        return '<div class="v-panel v-stat r-stat ' + cls + '"' + (cls === 'due' ? ' data-go="dues" role="button" tabindex="0" title="See all dues"' : '') + '><span class="v-stat-label">' + esc(label) + '</span><span class="v-stat-num">' + esc(num) + '</span><span class="v-stat-sub">' + esc(sub) + '</span></div>';
+        if (!S.ovShow) { num = MASK; sub = String(sub).replace(/−?₹[\d,.]+/g, MASK); }
+        return '<div class="v-panel v-stat r-stat ' + cls + (S.ovShow ? '' : ' masked') + '"' + (cls === 'due' ? ' data-go="dues" role="button" tabindex="0" title="See all dues"' : '') + '><span class="v-stat-label">' + esc(label) + '</span><span class="v-stat-num">' + esc(num) + '</span><span class="v-stat-sub">' + esc(sub) + '</span></div>';
     }
+    function paintEye() {
+        var b = $('rOvEye');
+        b.setAttribute('aria-pressed', S.ovShow ? 'true' : 'false');
+        b.title = S.ovShow ? 'Hide the amounts' : 'Show the amounts';
+        b.innerHTML = '<i class="far ' + (S.ovShow ? 'fa-eye-slash' : 'fa-eye') + '"></i> <span>' + (S.ovShow ? 'Hide amounts' : 'Show amounts') + '</span>';
+    }
+    $('rOvEye').addEventListener('click', function () { S.ovShow = !S.ovShow; renderOverview(); });
     function balance(account, upto) {
         var open = (S.settings.openings || {})[account] || null;
         var from = open && open.date ? open.date : '0000-01-01';
@@ -1391,6 +1402,7 @@
        --------------------------------------------------------------- */
     var TITLES = { entry: 'New entry', overview: 'Overview', reports: 'Reports', lists: 'Parties & lists', settings: 'Settings' };
     function show(view) {
+        if (view === 'overview' && S.view !== 'overview') S.ovShow = false;   // amounts hidden each time Overview is opened
         S.view = view;
         closeSuggest();
         document.querySelectorAll('.v-view').forEach(function (v) { v.hidden = v.id !== 'view-' + view; });
@@ -1440,5 +1452,5 @@
         else showLogin('');
     }, 0);
 
-    window.RNP = { build: 5, S: S, api: api, flush: flush, queue: function () { return queue; } };   // build: update number, must match rnp.html and rnp.css
+    window.RNP = { build: 6, S: S, api: api, flush: flush, queue: function () { return queue; } };   // build: update number, must match rnp.html and rnp.css
 })();

@@ -8,7 +8,7 @@
     <link rel="icon" type="image/png" href="favicon.png">
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css">
     <link href="https://fonts.googleapis.com/css2?family=Montserrat:wght@300;400;500;600;700&display=swap" rel="stylesheet">
-    <link rel="stylesheet" href="assets/rnp.css">
+    <link rel="stylesheet" href="assets/rnp.css?v=6">
 
     <!-- =================================================================
          SETTING: paste the web app URL of the Receipts & Payments script (ends with /exec)
@@ -159,6 +159,7 @@
                 <div class="r-filters">
                     <div class="r-chips" id="rOvPeriod"></div>
                     <span class="v-muted v-small" id="rOvRange"></span>
+                    <button type="button" class="r-eye" id="rOvEye" aria-pressed="false" title="Show the amounts"><i class="far fa-eye"></i> <span>Show amounts</span></button>
                 </div>
                 <div class="v-stats r-stats" id="rOvTiles"></div>
                 <div class="v-panel v-pad r-chart-card r-collect-card">
@@ -287,6 +288,24 @@
     <!-- Printed report -->
     <div class="r-print" id="rPrint"></div>
 
-    <script src="assets/rnp.js"></script>
+    <script src="assets/rnp.js?v=6"></script>
+    <script>
+        /* The three files of this page must be from the same update. If the browser or the website
+           still has an older copy of one, say so plainly instead of acting strangely. */
+        (function () {
+            var want = 6;
+            var js = window.RNP && window.RNP.build;
+            var css = parseInt(getComputedStyle(document.documentElement).getPropertyValue('--rnp-build'), 10);
+            if (js === want && css === want) return;
+            var old = [];
+            if (js !== want) old.push('assets/rnp.js');
+            if (css !== want) old.push('assets/rnp.css');
+            var d = document.createElement('div');
+            d.setAttribute('role', 'alert'); d.id = 'rOldFiles';
+            d.style.cssText = 'position:fixed;left:0;right:0;top:0;z-index:999;padding:12px 16px;background:#8a1c12;color:#fff;font:14px/1.5 Arial,sans-serif;text-align:center';
+            d.textContent = 'This page is using an older copy of ' + old.join(' and ') + '. Press Ctrl + F5 to reload. If this message stays, upload ' + old.join(' and ') + ' from the latest pack again (into the assets folder).';
+            document.body.appendChild(d);
+        })();
+    </script>
 </body>
 </html>
